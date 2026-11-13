@@ -420,6 +420,7 @@ class ConsultRetrievalResult:
     best_cosine: Optional[float]
     re_index_needed_guidelines: list[ReindexNotice]
     sanitized_fts_query: str
+    retrieval_warning: Optional[str] = None
 
 
 def consult_retrieve(
@@ -431,6 +432,8 @@ def consult_retrieve(
     specialty: Optional[str] = None,
 ) -> ConsultRetrievalResult:
     """Retrieve BM25 top 15 + vector top 15, fuse with RRF, keep TOP_K, and track best cosine."""
+    from openai import RateLimitError
+
     clean_query = query.strip()
     top_k = max(1, settings.top_k)
     candidate_limit = 15
@@ -450,9 +453,18 @@ def consult_retrieve(
     raw_vector_hits: list[SearchHit] = []
     cached = index_cache.get_or_build(conn, settings.embedding_model)
     best_cosine: Optional[float] = 0.0 if cached.matrix.size > 0 else None
+    retrieval_warning: Optional[str] = None
 
     if cached.matrix.size > 0 and embedding_client is not None:
-        q_vectors = embedding_client.embed([clean_query], model=settings.embedding_model)
+        try:
+            q_vectors = embedding_client.embed([clean_query], model=settings.embedding_model)
+        except RateLimitError:
+            q_vectors = []
+            best_cosine = None
+            retrieval_warning = (
+                f"Vector embedding quota exceeded ({settings.embedding_model}); "
+                "using BM25 keyword retrieval only (MIN_COSINE floor bypassed)."
+            )
         if q_vectors:
             raw_vector_hits = vector_search(
                 conn=conn,
@@ -490,6 +502,7 @@ def consult_retrieve(
         best_cosine=best_cosine,
         re_index_needed_guidelines=re_index_notices,
         sanitized_fts_query=sanitized,
+        retrieval_warning=retrieval_warning,
     )
 
 

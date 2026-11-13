@@ -239,7 +239,8 @@ def run_consult(
     created_at = datetime.now(timezone.utc).isoformat()
 
     below_cosine_floor = (
-        settings.min_cosine > 0.0
+        retrieval.retrieval_warning is None
+        and settings.min_cosine > 0.0
         and (retrieval.best_cosine is None or retrieval.best_cosine < settings.min_cosine)
     )
     no_chunks = len(retrieved_chunks) == 0
@@ -286,6 +287,7 @@ def run_consult(
             ),
             retrieved_chunks=retrieved_chunks,
             re_index_needed_guidelines=retrieval.re_index_needed_guidelines,
+            retrieval_warning=retrieval.retrieval_warning,
             best_cosine=retrieval.best_cosine,
             min_cosine=settings.min_cosine,
             llm_skipped=True,
@@ -328,6 +330,7 @@ def run_consult(
         verification=verified.verification,
         retrieved_chunks=retrieved_chunks,
         re_index_needed_guidelines=retrieval.re_index_needed_guidelines,
+        retrieval_warning=retrieval.retrieval_warning,
         best_cosine=retrieval.best_cosine,
         min_cosine=settings.min_cosine,
         llm_skipped=False,

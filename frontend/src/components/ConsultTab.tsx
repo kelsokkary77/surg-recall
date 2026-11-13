@@ -415,7 +415,10 @@ export function ConsultTab() {
                 </span>
               )}
             </div>
-            <div className="text-[11px] font-mono text-slate-400">
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-400">
+              {result.active_llm_model && !result.llm_skipped && (
+                <span>LLM {result.active_llm_model}</span>
+              )}
               {result.best_cosine !== null && (
                 <span>
                   best cosine {result.best_cosine.toFixed(3)} / floor {result.min_cosine.toFixed(2)}
@@ -423,6 +426,13 @@ export function ConsultTab() {
               )}
             </div>
           </div>
+
+          {result.retrieval_warning && (
+            <div className="rounded-xl bg-amber-500/10 border border-amber-500/40 px-3.5 py-2.5 text-xs text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+              <span>{result.retrieval_warning}</span>
+            </div>
+          )}
 
           {result.re_index_needed_guidelines.length > 0 && (
             <div className="rounded-xl bg-amber-500/10 border border-amber-500/40 px-3.5 py-2.5 text-xs text-amber-200 flex items-start gap-2">

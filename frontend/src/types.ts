@@ -169,6 +169,7 @@ export interface ConsultResponse {
   verification: VerificationSummary;
   retrieved_chunks: SearchHit[];
   re_index_needed_guidelines: ReindexNotice[];
+  retrieval_warning: string | null;
   best_cosine: number | null;
   min_cosine: number;
   llm_skipped: boolean;

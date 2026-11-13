@@ -459,6 +459,110 @@ class TestConsultEndpointAndFloor:
             # Retrieved chunks must still be returned for UI inspection
             assert len(body["retrieved_chunks"]) >= 1
 
+    def test_consult_falls_back_to_bm25_when_embedding_hits_rate_limit(self, tmp_path: Path) -> None:
+        import httpx
+        from openai import RateLimitError
+
+        settings = Settings(
+            llm_base_url="https://api.deepseek.com/v1",
+            llm_api_key="llm-key",
+            llm_model="deepseek-flash",
+            embedding_model="gemini-embedding-001",
+            app_token="secret-token",
+            min_cosine=0.62,
+            top_k=5,
+            data_dir=tmp_path / "data",
+            frontend_dist=tmp_path / "dist",
+        )
+        fake_embedder = _ConsultFakeEmbeddings()
+
+        class _QuotaExhaustedQueryEmbedder:
+            def embed(self, texts: Sequence[str], model: str) -> list[list[float]]:
+                req = httpx.Request("POST", "https://generativelanguage.googleapis.com/embeddings")
+                resp = httpx.Response(429, request=req)
+                raise RateLimitError(
+                    "Embed content requests per day limit exceeded.",
+                    response=resp,
+                    body=None,
+                )
+
+        def mock_handler(_sys: str, user_prompt: str, _model: str) -> ConsultLLMOutput:
+            start = user_prompt.index('<chunk id="') + len('<chunk id="')
+            end = user_prompt.index('"', start)
+            cid = user_prompt[start:end]
+            return ConsultLLMOutput.model_validate(
+                {
+                    "ranked_differential": [
+                        {
+                            "condition": "Acute calculous cholecystitis",
+                            "probability_tier": "High",
+                            "discriminating_features": "Gallbladder symptoms",
+                            "evidence_chunk_ids": [cid],
+                        }
+                    ],
+                    "discriminating_workup": [],
+                    "management_algorithm": {
+                        "unstable_patient": "Drainage",
+                        "stable_patient": "Early cholecystectomy",
+                        "operative_trigger": "Sepsis",
+                        "evidence_chunk_ids": [cid],
+                    },
+                    "surgical_pearls_and_pitfalls": [],
+                    "citations": [
+                        {
+                            "chunk_id": cid,
+                            "exact_excerpt": "Early laparoscopic cholecystectomy should be performed within 7 days of symptom onset",
+                        }
+                    ],
+                    "insufficient_evidence": False,
+                }
+            )
+
+        mock_llm = _RecordingMockLLM(mock_handler)
+        app = create_app(settings_override=settings)
+        app.dependency_overrides[get_embedding_client] = lambda: fake_embedder
+        app.dependency_overrides[get_optional_embedding_client] = lambda: _QuotaExhaustedQueryEmbedder()
+        app.dependency_overrides[get_optional_llm_client] = lambda: mock_llm
+
+        headers = {"X-App-Token": "secret-token"}
+        with TestClient(app) as client:
+            up = client.post(
+                "/api/guidelines/upload",
+                headers=headers,
+                files={"file": ("cholecystitis.pdf", _make_two_page_pdf(), "application/pdf")},
+                data={"title": "WSES ACC 2020", "specialty": "Biliary", "year": "2020"},
+            )
+            assert up.status_code == 201
+
+            # In-scope BM25 hit still invokes LLM cleanly with clear retrieval_warning
+            ok_res = client.post(
+                "/api/consult",
+                headers=headers,
+                json={"vignette": "Acute calculous cholecystitis early laparoscopic surgery"},
+            )
+            assert ok_res.status_code == 200, ok_res.text
+            ok_body = ok_res.json()
+            assert ok_body["llm_skipped"] is False
+            assert ok_body["insufficient_evidence"] is False
+            assert ok_body["best_cosine"] is None
+            assert ok_body["retrieval_warning"] is not None
+            assert "BM25 keyword retrieval only" in ok_body["retrieval_warning"]
+            assert ok_body["active_llm_model"] == "deepseek-flash"
+            assert ok_body["verification"]["citations_verified"] == 1
+            assert len(mock_llm.calls) == 1
+
+            # Out-of-scope query with 0 BM25 hits still abstains and skips LLM
+            oob_res = client.post(
+                "/api/consult",
+                headers=headers,
+                json={"vignette": "Glioblastoma multiforme craniotomy"},
+            )
+            assert oob_res.status_code == 200, oob_res.text
+            oob_body = oob_res.json()
+            assert oob_body["llm_skipped"] is True
+            assert oob_body["insufficient_evidence"] is True
+            assert len(mock_llm.calls) == 1
+
     def test_format_chunks_context_wraps_xml_and_tags_manual_note(self) -> None:
         chunks = [
             SearchHit(

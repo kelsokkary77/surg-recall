@@ -288,6 +288,7 @@ class ConsultResponse(BaseModel):
     verification: VerificationSummary
     retrieved_chunks: list[SearchHit] = Field(default_factory=list)
     re_index_needed_guidelines: list[ReindexNotice] = Field(default_factory=list)
+    retrieval_warning: Optional[str] = None
     best_cosine: Optional[float] = None
     min_cosine: float = 0.0
     llm_skipped: bool = False
