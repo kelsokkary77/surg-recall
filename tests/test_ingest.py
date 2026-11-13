@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import pymupdf
 
-from backend.ingest import OpenAIEmbeddingClient, TextSegment, chunk_text_segments, extract_pdf_document
+from backend.ingest import (
+    OpenAIEmbeddingClient,
+    TextSegment,
+    _is_font_bold,
+    chunk_text_segments,
+    extract_pdf_document,
+    is_heading_line,
+)
 
 
 def _build_heading_and_footer_pdf() -> bytes:
@@ -365,3 +372,126 @@ class TestOpenAIEmbeddingIndexHandling:
         out = client.embed([f"t{i}" for i in range(32)], model="gemini-embedding-001")
         assert len(out) == 32
         assert calls == [32, 16, 16]
+
+
+class TestBackMatterAndCitationFiltering:
+    def test_bmc_bold_font_and_citation_rejection_helpers(self) -> None:
+        assert _is_font_bold(4, "DdyytbAdvTTaf7f9f4f.B") is True
+        assert _is_font_bold(4, "DdyytbAdvTTaf7f9f4f.B+20") is True
+        assert _is_font_bold(4, "HgjbhqJqkbfpAdvTTaf7f9f4", {"hgjbhqjqkbfpadvttaf7f9f4f.b"}) is True
+        assert _is_font_bold(4, "AdvTT5ada87cc") is False
+
+        assert is_heading_line("AJR. 2006;186:680–6.", 7.5, False, 9.8) is False
+        assert is_heading_line("1097/MCC.0000000000000289.", 7.5, False, 9.8) is False
+        assert is_heading_line("12. Smith J, Doe A. Hernia trial.", 7.5, False, 9.8) is False
+        assert is_heading_line("References", 7.5, False, 9.8) is True
+
+    def test_excludes_back_matter_references_and_author_details_from_chunks(self) -> None:
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=595, height=842)
+        p1.insert_text((60, 80), "Emergency Hernia Management", fontsize=14, fontname="hebo")
+        p1.insert_textbox(
+            pymupdf.Rect(60, 110, 520, 400),
+            "Patients undergoing emergency repair of complicated abdominal wall hernias with intestinal strangulation should receive prosthetic or biologic mesh based on contamination class.",
+            fontsize=10,
+            fontname="helv",
+        )
+
+        p2 = doc.new_page(width=595, height=842)
+        p2.insert_textbox(
+            pymupdf.Rect(60, 80, 520, 500),
+            (
+                "Acknowledgements\n"
+                "We thank the surgical working group.\n"
+                "Author details\n"
+                "Department of Emergency Surgery, Bologna, Italy.\n"
+                "References\n"
+                "1. Smith J, Doe A. Complicated hernia outcomes. AJR. 2006;186:680–6.\n"
+                "1097/MCC.0000000000000289."
+            ),
+            fontsize=7.5,
+            fontname="helv",
+        )
+
+        p3 = doc.new_page(width=595, height=842)
+        p3.insert_text((60, 80), "Publisher's Note", fontsize=10, fontname="hebo")
+        p3.insert_textbox(
+            pymupdf.Rect(60, 110, 520, 300),
+            "2. Jones B, Lee C. Groin hernia mesh management. Surg Endosc. 2019;33:100–9.",
+            fontsize=7.5,
+            fontname="helv",
+        )
+
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        page_count, pages_text, chunks, _report = extract_pdf_document(pdf_bytes)
+        assert page_count == 3
+        assert len(pages_text) == 3
+        # Page Inspector retains raw page text for bibliography pages
+        assert "Smith J, Doe A" in pages_text[1][1]
+
+        joined_chunks = "\n".join(c.content for c in chunks)
+        normalized = " ".join(joined_chunks.split())
+        assert "Emergency Hernia Management" in normalized
+        assert "intestinal strangulation" in normalized
+        assert "Smith J" not in joined_chunks
+        assert "Jones B" not in joined_chunks
+        assert "1097/MCC" not in joined_chunks
+        assert "Bologna, Italy" not in joined_chunks
+        assert "Publisher's Note" not in joined_chunks
+        for ch in chunks:
+            assert "AJR" not in ch.section_header
+            assert "1097/MCC" not in ch.section_header
+
+    def test_resumes_after_mid_doc_references_and_ignores_table_column_header(self) -> None:
+        doc = pymupdf.open()
+        p1 = doc.new_page(width=595, height=842)
+        p1.insert_text((60, 80), "Diagnostic Criteria", fontsize=14, fontname="hebo")
+        p1.insert_textbox(
+            pymupdf.Rect(60, 110, 520, 170),
+            "Right upper quadrant Murphy sign and elevated CRP support acute cholecystitis.",
+            fontsize=10,
+            fontname="helv",
+        )
+        # Simulated unbordered table header containing non-bold "References" column
+        p1.insert_textbox(
+            pymupdf.Rect(60, 190, 520, 320),
+            "References\nYear\nn\nGrade I\nYokoe\n2017\n120\n4 days",
+            fontsize=8.5,
+            fontname="helv",
+        )
+        p1.insert_text((60, 350), "Severity Assessment", fontsize=11, fontname="hebo")
+        p1.insert_textbox(
+            pymupdf.Rect(60, 380, 520, 440),
+            "Organ dysfunction defines Grade III severe acute cholecystitis requiring urgent drainage.",
+            fontsize=10,
+            fontname="helv",
+        )
+
+        p2 = doc.new_page(width=595, height=842)
+        p2.insert_text((60, 80), "References", fontsize=11, fontname="hebo")
+        p2.insert_textbox(
+            pymupdf.Rect(60, 110, 520, 180),
+            "1. Yokoe M, Takada T. TG13 severity grading. J Hepatobiliary. 2013;20:35–46.",
+            fontsize=8.5,
+            fontname="helv",
+        )
+        p2.insert_text((60, 220), "Chapter 2: Appendicitis Treatment", fontsize=14, fontname="hebo")
+        p2.insert_textbox(
+            pymupdf.Rect(60, 250, 520, 320),
+            "Laparoscopic appendectomy reduces surgical site infection compared with open appendectomy.",
+            fontsize=10,
+            fontname="helv",
+        )
+
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        _pc, _pages_text, chunks, _report = extract_pdf_document(pdf_bytes)
+        joined = "\n".join(c.content for c in chunks)
+        assert "Severity Assessment" in joined
+        assert "urgent drainage" in joined
+        assert "TG13 severity grading" not in joined
+        assert "Chapter 2: Appendicitis Treatment" in joined
+        assert "Laparoscopic appendectomy reduces" in joined

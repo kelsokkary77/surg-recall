@@ -6,6 +6,7 @@ import re
 import sqlite3
 import statistics
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -194,13 +195,170 @@ def compute_image_coverage(
     return min(1.0, max(0.0, union_area / page_area))
 
 
+_BACK_MATTER_HEADINGS: frozenset[str] = frozenset(
+    {
+        "references",
+        "bibliography",
+        "reference list",
+        "literature cited",
+        "works cited",
+        "author details",
+        "authors' details",
+        "author contributions",
+        "authors' contributions",
+        "acknowledgement",
+        "acknowledgements",
+        "acknowledgment",
+        "acknowledgments",
+        "funding",
+        "funding sources",
+        "financial support",
+        "availability of data and materials",
+        "data availability",
+        "competing interests",
+        "conflict of interest",
+        "conflicts of interest",
+        "declarations",
+        "ethics approval and consent to participate",
+        "consent for publication",
+        "publisher's note",
+        "additional files",
+        "supplementary information",
+        "supplementary material",
+        "supplementary materials",
+        "supporting information",
+        "author affiliations",
+        "authors' affiliations",
+        "appendix: author's affiliations",
+        "appendix: authors' affiliations",
+    }
+)
+
+_REFERENCE_BACK_MATTER_KEYS: frozenset[str] = frozenset(
+    {
+        "references",
+        "bibliography",
+        "reference list",
+        "literature cited",
+        "works cited",
+    }
+)
+
+_BACK_MATTER_NON_EXIT_PREFIXES: tuple[str, ...] = (
+    "*correspondence",
+    "correspondence",
+    "received:",
+    "accepted:",
+    "published:",
+    "copyright",
+    "springer nature",
+    "publisher",
+    "additional file",
+)
+
+
+def normalize_back_matter_key(text: str) -> str:
+    """Normalize a candidate standalone back-matter heading key."""
+    clean = unicodedata.normalize("NFKC", _normalize_whitespace(text))
+    if not clean or len(clean) > 80:
+        return ""
+    norm = clean.replace("\u2019", "'").replace("\u2018", "'").lower()
+    norm = re.sub(r"[\s.:]+$", "", norm)
+    norm = re.sub(r"^\d+(?:\.\d+)*[.)]?\s+", "", norm)
+    return norm
+
+
+def is_back_matter_heading(text: str) -> bool:
+    """Return True if a standalone line names a bibliography or article back-matter section."""
+    return normalize_back_matter_key(text) in _BACK_MATTER_HEADINGS
+
+
+def _is_citation_or_doi_line(clean: str) -> bool:
+    """Detect DOIs, URLs, and journal citation lines that must never become section headers."""
+    lower = clean.lower()
+    if "doi:" in lower or "doi.org" in lower or "http://" in lower or "https://" in lower:
+        return True
+    if re.match(r"^(?:10\.\d{4,}|\d{3,}/[A-Za-z])", clean):
+        return True
+    if re.search(r"\b(?:19|20)\d{2}\s*;\s*\d+", clean):
+        return True
+    if re.match(r"^\d+\.\s+[A-Z][a-zA-Z\-]+\s+[A-Z]{1,3}(?:[,.]|\s)", clean):
+        return True
+    return False
+
+
+def _should_enter_back_matter(
+    line_text: str,
+    fsize: float,
+    is_bold: bool,
+    body_median_size: float,
+    block_lines: Sequence[tuple[str, float, bool]],
+    line_idx: int,
+    already_in_back_matter: bool,
+) -> bool:
+    """Check whether a line triggers bibliography/back-matter filtering (guarding table column headers)."""
+    key = normalize_back_matter_key(line_text)
+    if key not in _BACK_MATTER_HEADINGS:
+        return False
+    if key not in _REFERENCE_BACK_MATTER_KEYS or already_in_back_matter:
+        return True
+
+    trailing = [_normalize_whitespace(t) for t, _s, _b in block_lines[line_idx + 1 :] if t.strip()]
+    if not trailing:
+        return True
+
+    first_few = trailing[:4]
+    looks_like_bib = any(
+        re.match(r"^(?:\[?\d{1,3}\]?[.)]?\s+[A-Z]|\d{1,3}\.\s+)", item)
+        or bool(re.search(r"\b(?:19|20)\d{2}\s*;", item))
+        for item in first_few
+    )
+    if looks_like_bib:
+        return True
+
+    # Guard against unbordered table column headers like ["References", "Year", "n", "Grade I"]
+    if not is_bold and (body_median_size <= 0 or fsize < body_median_size * 1.05):
+        return False
+    return True
+
+
+def _can_exit_back_matter(
+    line_text: str,
+    fsize: float,
+    is_bold: bool,
+    body_median_size: float,
+) -> bool:
+    """Allow returning from mid-document back matter only on clear clinical/chapter headings."""
+    clean = _normalize_whitespace(line_text)
+    if not clean or is_back_matter_heading(clean):
+        return False
+    lower = unicodedata.normalize("NFKC", clean).lower()
+    if lower.startswith(_BACK_MATTER_NON_EXIT_PREFIXES) or clean.startswith("*"):
+        return False
+    if "affiliation" in lower or "supporting information" in lower:
+        return False
+    if re.match(r"^(?:\[?\d{1,3}\]?[.)]?\s+)", clean) and not re.match(
+        r"^(?:part|chapter|section|appendix)\b", lower
+    ):
+        return False
+    if not is_heading_line(clean, fsize, is_bold, body_median_size):
+        return False
+    if body_median_size > 0:
+        if fsize >= body_median_size * 1.10:
+            return True
+        if is_bold and fsize >= body_median_size * 0.95:
+            return True
+        return False
+    return is_bold
+
+
 def is_heading_line(
     text: str,
     font_size: float,
     is_bold: bool,
     body_median_size: float,
 ) -> bool:
-    """Determine if a line is a section heading via size, bold flag, or ALL-CAPS."""
+    """Determine if a line is a section heading via size, bold flag, ALL-CAPS, or back-matter title."""
     clean = _normalize_whitespace(text)
     if not clean:
         return False
@@ -210,6 +368,10 @@ def is_heading_line(
     words = clean.split()
     if len(clean) > 140 or len(words) > 16:
         return False
+    if _is_citation_or_doi_line(clean):
+        return False
+    if is_back_matter_heading(clean):
+        return True
 
     # Criterion 1: Font size clearly above body median
     if body_median_size > 0 and font_size >= body_median_size * 1.15:
@@ -221,8 +383,17 @@ def is_heading_line(
     if is_bold and len(clean) <= 120 and len(words) <= 12 and not clean.endswith("."):
         return True
 
-    # Criterion 3: Short ALL-CAPS line
-    if len(alpha_chars) >= 3 and clean.isupper() and len(clean) <= 100 and len(words) <= 12:
+    # Criterion 3: Short ALL-CAPS line with dominant alphabetic content
+    non_space_len = len(clean.replace(" ", ""))
+    alpha_ratio = len(alpha_chars) / max(1, non_space_len)
+    if (
+        len(alpha_chars) >= 4
+        and alpha_ratio >= 0.55
+        and clean.isupper()
+        and len(clean) <= 100
+        and len(words) <= 12
+        and not clean.endswith(".")
+    ):
         return True
 
     return False
@@ -475,11 +646,54 @@ def _extract_table_markdown(page: pymupdf.Page, tab: Any) -> str:
     return "\n".join([header, sep, *body]).strip()
 
 
+def _is_font_bold(flags: int, font_name: str, page_bold_fonts: set[str] | None = None) -> bool:
+    """Detect bold spans from PyMuPDF font flags or embedded PostScript/TeX font names."""
+    if flags & 16:
+        return True
+    lower = re.sub(r"^[a-z]{6}\+", "", font_name.lower()).strip()
+    if (
+        "bold" in lower
+        or "semibold" in lower
+        or "extrabold" in lower
+        or "demibold" in lower
+        or "heavy" in lower
+        or "black" in lower
+        or lower.endswith((".b", ".bi"))
+        or ".b+" in lower
+        or ".bi+" in lower
+    ):
+        return True
+    if page_bold_fonts:
+        if lower in page_bold_fonts:
+            return True
+        if len(lower) >= 20 and any(bf.startswith(lower) for bf in page_bold_fonts):
+            return True
+    return False
+
+
+def _extract_page_bold_fonts(page: pymupdf.Page) -> set[str]:
+    """Resolve full untruncated bold font names on the page (handles PyMuPDF 24-char truncation)."""
+    bold_fonts: set[str] = set()
+    try:
+        fonts = page.get_fonts(full=True)
+    except Exception:
+        return bold_fonts
+    for entry in fonts:
+        if len(entry) < 4:
+            continue
+        basefont = str(entry[3] or "")
+        stripped = re.sub(r"^[A-Z]{6}\+", "", basefont).strip()
+        if stripped and _is_font_bold(0, stripped):
+            bold_fonts.add(stripped.lower())
+    return bold_fonts
+
+
 def _extract_dict_blocks(
     page: pymupdf.Page,
 ) -> list[tuple[tuple[float, float, float, float], list[tuple[str, float, bool]]]]:
     """Extract text blocks with bbox and per-line font/bold metadata from PyMuPDF dict."""
     result: list[tuple[tuple[float, float, float, float], list[tuple[str, float, bool]]]] = []
+    page_bold_fonts = _extract_page_bold_fonts(page)
     page_dict = page.get_text("dict", sort=True)
     for blk in page_dict.get("blocks", []):
         if blk.get("type", 0) != 0:
@@ -503,8 +717,7 @@ def _extract_dict_blocks(
                     size = float(span.get("size", 11.0))
                     weighted_sizes.append((size, n_chars))
                     flags = int(span.get("flags", 0))
-                    font_name = str(span.get("font", "")).lower()
-                    is_span_bold = bool(flags & 16) or ("bold" in font_name)
+                    is_span_bold = _is_font_bold(flags, str(span.get("font", "")), page_bold_fonts)
                     if is_span_bold:
                         bold_chars += n_chars
                     total_chars += n_chars
@@ -704,6 +917,8 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
         pages_text: list[tuple[int, str]] = []
         page_reports: list[PageReport] = []
         last_was_heading = False
+        last_heading_in_segments = False
+        in_back_matter = False
 
         for page_idx in range(page_count):
             page_num = page_idx + 1
@@ -731,83 +946,138 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
             )
             kept_block_bboxes = [b[0] for b in ordered_blocks]
             page_extracted_parts: list[str] = []
+            was_bm_at_page_start = in_back_matter
+            bm_entered_y: float | None = None
+            bm_exited_y: float | None = None
 
-            for _bbox, raw_text, lines in ordered_blocks:
+            for bbox, raw_text, lines in ordered_blocks:
                 if not lines:
                     clean_block = _join_lines(raw_text.splitlines())
                     if clean_block:
                         page_extracted_parts.append(clean_block)
-                        text_segments.append(
-                            TextSegment(
-                                page_number=page_num,
-                                section_header=current_section_header,
-                                text=clean_block,
+                        if not in_back_matter:
+                            text_segments.append(
+                                TextSegment(
+                                    page_number=page_num,
+                                    section_header=current_section_header,
+                                    text=clean_block,
+                                )
                             )
-                        )
+                            last_heading_in_segments = False
                         last_was_heading = False
                     continue
 
                 para_lines: list[str] = []
-                for line_text, fsize, is_bold in lines:
-                    if is_heading_line(line_text, fsize, is_bold, body_median_size):
+                for line_idx, (line_text, fsize, is_bold) in enumerate(lines):
+                    enters_bm = _should_enter_back_matter(
+                        line_text,
+                        fsize,
+                        is_bold,
+                        body_median_size,
+                        lines,
+                        line_idx,
+                        in_back_matter,
+                    )
+                    exits_bm = (
+                        in_back_matter
+                        and not enters_bm
+                        and _can_exit_back_matter(line_text, fsize, is_bold, body_median_size)
+                    )
+                    is_clinical_heading = (
+                        not in_back_matter
+                        and not enters_bm
+                        and is_heading_line(line_text, fsize, is_bold, body_median_size)
+                    )
+
+                    if enters_bm or exits_bm or is_clinical_heading:
                         if para_lines:
                             para_text = _join_lines(para_lines)
                             page_extracted_parts.append(para_text)
-                            text_segments.append(
-                                TextSegment(
-                                    page_number=page_num,
-                                    section_header=current_section_header,
-                                    text=para_text,
+                            if not in_back_matter:
+                                text_segments.append(
+                                    TextSegment(
+                                        page_number=page_num,
+                                        section_header=current_section_header,
+                                        text=para_text,
+                                    )
                                 )
-                            )
                             para_lines = []
                             last_was_heading = False
+                            last_heading_in_segments = False
 
                         heading_piece = _normalize_whitespace(line_text)
-                        if last_was_heading and text_segments and text_segments[-1].page_number == page_num:
-                            current_section_header = f"{current_section_header} {heading_piece}".strip()
-                            text_segments[-1].section_header = current_section_header
-                            text_segments[-1].text = current_section_header
-                            if page_extracted_parts:
-                                page_extracted_parts[-1] = current_section_header
-                        else:
+                        if enters_bm:
+                            if not in_back_matter:
+                                in_back_matter = True
+                                bm_entered_y = bbox[1] if bm_entered_y is None else min(bm_entered_y, bbox[1])
                             current_section_header = heading_piece
-                            text_segments.append(
-                                TextSegment(
-                                    page_number=page_num,
-                                    section_header=current_section_header,
-                                    text=current_section_header,
-                                )
-                            )
                             page_extracted_parts.append(heading_piece)
-                        last_was_heading = True
+                            last_was_heading = True
+                            last_heading_in_segments = False
+                        else:
+                            if exits_bm:
+                                in_back_matter = False
+                                bm_exited_y = bbox[1]
+                            if (
+                                last_was_heading
+                                and last_heading_in_segments
+                                and text_segments
+                                and text_segments[-1].page_number == page_num
+                            ):
+                                current_section_header = f"{current_section_header} {heading_piece}".strip()
+                                text_segments[-1].section_header = current_section_header
+                                text_segments[-1].text = current_section_header
+                                if page_extracted_parts:
+                                    page_extracted_parts[-1] = current_section_header
+                            else:
+                                current_section_header = heading_piece
+                                text_segments.append(
+                                    TextSegment(
+                                        page_number=page_num,
+                                        section_header=current_section_header,
+                                        text=current_section_header,
+                                    )
+                                )
+                                page_extracted_parts.append(heading_piece)
+                            last_was_heading = True
+                            last_heading_in_segments = True
                     else:
                         para_lines.append(line_text)
 
                 if para_lines:
                     para_text = _join_lines(para_lines)
                     page_extracted_parts.append(para_text)
-                    text_segments.append(
-                        TextSegment(
+                    if not in_back_matter:
+                        text_segments.append(
+                            TextSegment(
+                                page_number=page_num,
+                                section_header=current_section_header,
+                                text=para_text,
+                            )
+                        )
+                    last_was_heading = False
+                    last_heading_in_segments = False
+
+            # Store clinical tables on this page as unsplit standalone chunks (skip back-matter tables)
+            for tb, md_table in found_tables:
+                page_extracted_parts.append(md_table)
+                include_table = False
+                if not was_bm_at_page_start and not in_back_matter:
+                    include_table = True
+                elif not was_bm_at_page_start and in_back_matter:
+                    include_table = bm_entered_y is not None and tb[3] <= bm_entered_y + 4.0
+                elif was_bm_at_page_start and not in_back_matter:
+                    include_table = bm_exited_y is None or tb[1] >= bm_exited_y - 4.0
+                if include_table:
+                    table_chunks.append(
+                        DraftChunk(
+                            id=str(uuid.uuid4()),
                             page_number=page_num,
                             section_header=current_section_header,
-                            text=para_text,
+                            kind="table",
+                            content=md_table,
                         )
                     )
-                    last_was_heading = False
-
-            # Store tables on this page as unsplit standalone chunks
-            for _tb, md_table in found_tables:
-                table_chunks.append(
-                    DraftChunk(
-                        id=str(uuid.uuid4()),
-                        page_number=page_num,
-                        section_header=current_section_header,
-                        kind="table",
-                        content=md_table,
-                    )
-                )
-                page_extracted_parts.append(md_table)
 
             page_full_text = "\n\n".join(page_extracted_parts).strip()
             pages_text.append((page_num, page_full_text))
