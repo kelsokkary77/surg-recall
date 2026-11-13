@@ -324,3 +324,56 @@ export interface AnswerCheckResponse {
   what_you_missed: string;
   critical_rule: string;
 }
+
+export type CasePhase = "preop" | "postop";
+
+export interface SurgicalCaseOut {
+  id: string;
+  title: string;
+  system: string;
+  search_keywords: string;
+  is_custom: boolean;
+  has_preop_cache: boolean;
+  has_postop_cache: boolean;
+  created_at: string;
+}
+
+export interface SurgicalCaseListResponse {
+  count: number;
+  cases: SurgicalCaseOut[];
+}
+
+export interface CaseChecklistItemOut {
+  id: string;
+  title: string;
+  detail: string;
+  timing_or_trigger: string;
+  critical: boolean;
+  evidence_chunk_ids: string[];
+}
+
+export interface CaseChecklistSectionOut {
+  id: string;
+  title: string;
+  items: CaseChecklistItemOut[];
+}
+
+export interface CaseChecklistResponse {
+  case_id: string;
+  case_title: string;
+  system: string;
+  phase: CasePhase;
+  sections: CaseChecklistSectionOut[];
+  missing_guidelines_note: string | null;
+  citations: VerifiedCitation[];
+  insufficient_evidence: boolean;
+  evidence_gap_note: string | null;
+  items_omitted_ungrounded: number;
+  verification: VerificationSummary;
+  retrieved_chunks: SearchHit[];
+  best_cosine: number | null;
+  retrieval_warning: string | null;
+  active_llm_model: string | null;
+  cached: boolean;
+  generated_at: string;
+}

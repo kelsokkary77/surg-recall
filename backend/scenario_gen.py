@@ -10,7 +10,7 @@ from typing import Any, Optional, Sequence
 import uuid
 
 from backend.config import Settings
-from backend.consult import ConsultLLMClient, format_chunks_context
+from backend.consult import ConsultLLMClient, call_structured_json as _call_structured_json, format_chunks_context
 from backend.fsrs import FSRSCardState, new_card_state_json, preview_intervals, schedule_review
 from backend.models import (
     AnswerCheckResponse,
@@ -81,25 +81,6 @@ _PRIORITY_RANK = {
     "High-frequency": 2,
     "Long tail": 3,
 }
-
-
-def _call_structured_json(
-    llm_client: Any,
-    response_model: Any,
-    system_prompt: str,
-    user_prompt: str,
-    model: str,
-    temperature: float = 0.2,
-) -> Any:
-    if hasattr(llm_client, "generate_structured_json"):
-        return llm_client.generate_structured_json(
-            response_model=response_model,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            model=model,
-            temperature=temperature,
-        )
-    raise ValueError("Configured LLM client does not support structured scenario generation.")
 
 
 def _row_to_search_hit(row: sqlite3.Row) -> SearchHit:

@@ -15,6 +15,12 @@ import pymupdf
 from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse
 
+from backend.cases import (
+    create_surgical_case,
+    delete_surgical_case,
+    get_or_generate_case_checklist,
+    list_surgical_cases,
+)
 from backend.config import Settings, get_settings
 from backend.consult import ConsultLLMClient, OpenAIConsultLLMClient, run_consult
 from backend.db import db_session, init_db, verify_fts5
@@ -25,6 +31,8 @@ from backend.models import (
     CardReviewRequest,
     CardReviewResponse,
     CardUpdateRequest,
+    CaseChecklistResponse,
+    CasePhase,
     ChunkOut,
     ConsultRequest,
     ConsultResponse,
@@ -46,6 +54,9 @@ from backend.models import (
     RecallCardOut,
     SearchResponse,
     SeedScriptsResponse,
+    SurgicalCaseCreateRequest,
+    SurgicalCaseListResponse,
+    SurgicalCaseOut,
     TrainQueueResponse,
     TrainSummaryResponse,
 )
@@ -810,6 +821,74 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
                 (now, now, card_id),
             )
         return {"deleted": True, "id": card_id}
+
+    @api.get("/cases", response_model=SurgicalCaseListResponse)
+    def cases_list(
+        settings: Settings = Depends(get_app_settings),
+    ) -> SurgicalCaseListResponse:
+        with db_session(settings.db_path) as conn:
+            return list_surgical_cases(conn)
+
+    @api.post("/cases", response_model=SurgicalCaseOut, status_code=status.HTTP_201_CREATED)
+    def cases_create(
+        payload: SurgicalCaseCreateRequest,
+        settings: Settings = Depends(get_app_settings),
+    ) -> SurgicalCaseOut:
+        try:
+            with db_session(settings.db_path) as conn:
+                return create_surgical_case(conn, payload)
+        except ValueError as exc:
+            msg = str(exc)
+            if "already exists" in msg.lower():
+                raise HTTPException(status_code=409, detail=msg) from exc
+            raise HTTPException(status_code=400, detail=msg) from exc
+
+    @api.delete("/cases/{case_id}")
+    def cases_delete(
+        case_id: str,
+        settings: Settings = Depends(get_app_settings),
+    ) -> dict[str, Any]:
+        try:
+            with db_session(settings.db_path) as conn:
+                delete_surgical_case(conn, case_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"deleted": True, "id": case_id}
+
+    @api.get("/cases/{case_id}/checklist", response_model=CaseChecklistResponse)
+    def cases_checklist(
+        case_id: str,
+        phase: CasePhase = Query(...),
+        refresh: bool = Query(default=False),
+        settings: Settings = Depends(get_app_settings),
+        vector_cache: VectorIndexCache = Depends(get_vector_cache),
+        embedding_client: Optional[EmbeddingClient] = Depends(get_optional_embedding_client),
+        llm_client: Optional[ConsultLLMClient] = Depends(get_optional_llm_client),
+    ) -> CaseChecklistResponse:
+        try:
+            with db_session(settings.db_path) as conn:
+                return get_or_generate_case_checklist(
+                    conn=conn,
+                    index_cache=vector_cache,
+                    settings=settings,
+                    embedding_client=embedding_client,
+                    llm_client=llm_client,
+                    case_id=case_id,
+                    phase=phase,
+                    refresh=refresh,
+                )
+        except ValueError as exc:
+            msg = str(exc)
+            if "not found" in msg.lower():
+                raise HTTPException(status_code=404, detail=msg) from exc
+            if "API key" in msg:
+                raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=msg) from exc
+            raise HTTPException(status_code=400, detail=msg) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Case checklist generation failed: {type(exc).__name__}: {exc}",
+            ) from exc
 
     app.include_router(api)
 

@@ -3,6 +3,8 @@ import type {
   CardMode,
   CardReviewResponse,
   CardStatus,
+  CaseChecklistResponse,
+  CasePhase,
   ConsultResponse,
   EmbedPendingResponse,
   GenerateScenarioResponse,
@@ -15,6 +17,8 @@ import type {
   RecallCardOut,
   SearchResponse,
   SeedScriptsResponse,
+  SurgicalCaseListResponse,
+  SurgicalCaseOut,
   TrainQueueResponse,
   TrainSummaryResponse
 } from "./types";
@@ -320,4 +324,39 @@ export async function deleteTrainCard(cardId: string): Promise<void> {
   await apiFetch(`/api/train/cards/${encodeURIComponent(cardId)}`, {
     method: "DELETE"
   });
+}
+
+export async function fetchSurgicalCases(): Promise<SurgicalCaseListResponse> {
+  const res = await apiFetch("/api/cases");
+  return (await res.json()) as SurgicalCaseListResponse;
+}
+
+export async function createSurgicalCase(payload: {
+  title: string;
+  system: string;
+  search_keywords?: string;
+}): Promise<SurgicalCaseOut> {
+  const res = await apiFetch("/api/cases", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  return (await res.json()) as SurgicalCaseOut;
+}
+
+export async function deleteSurgicalCase(caseId: string): Promise<void> {
+  await apiFetch(`/api/cases/${encodeURIComponent(caseId)}`, {
+    method: "DELETE"
+  });
+}
+
+export async function fetchCaseChecklist(
+  caseId: string,
+  phase: CasePhase,
+  refresh = false
+): Promise<CaseChecklistResponse> {
+  const sp = new URLSearchParams({ phase });
+  if (refresh) sp.set("refresh", "true");
+  const res = await apiFetch(`/api/cases/${encodeURIComponent(caseId)}/checklist?${sp.toString()}`);
+  return (await res.json()) as CaseChecklistResponse;
 }

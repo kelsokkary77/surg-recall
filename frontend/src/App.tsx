@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
-import { BookMarked, BrainCircuit, Lock, Stethoscope, Wifi, WifiOff } from "lucide-react";
+import { BookMarked, BrainCircuit, ClipboardCheck, Lock, Stethoscope, Wifi, WifiOff } from "lucide-react";
 import { ApiError, fetchHealth, fetchTrainSummary, getStoredToken, onUnauthorized, setStoredToken } from "./api";
+import { CasesTab } from "./components/CasesTab";
 import { ConsultTab } from "./components/ConsultTab";
 import { LibraryTab } from "./components/LibraryTab";
 import { TokenGate } from "./components/TokenGate";
 import { TrainTab } from "./components/TrainTab";
 
-type TabId = "consult" | "train" | "library";
+type TabId = "consult" | "cases" | "train" | "library";
 
 export function App() {
   const [activeTab, setActiveTab] = useState<TabId>("consult");
@@ -132,6 +133,8 @@ export function App() {
 
         {activeTab === "consult" && <ConsultTab onCardCreated={refreshTrainDueCount} />}
 
+        {activeTab === "cases" && <CasesTab />}
+
         {activeTab === "train" && <TrainTab onDueCountChange={setTrainDueCount} />}
       </main>
 
@@ -142,11 +145,12 @@ export function App() {
         </div>
         <nav
           aria-label="Primary navigation"
-          className="max-w-4xl mx-auto grid grid-cols-3 h-16 px-2"
+          className="max-w-4xl mx-auto grid grid-cols-4 h-16 px-2"
         >
           {(
             [
               { id: "consult", label: "Consult", icon: Stethoscope },
+              { id: "cases", label: "Cases", icon: ClipboardCheck },
               { id: "train", label: "Train", icon: BrainCircuit },
               { id: "library", label: "Library", icon: BookMarked }
             ] as const

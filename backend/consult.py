@@ -206,6 +206,26 @@ class OpenAIConsultLLMClient:
         )
 
 
+def call_structured_json(
+    llm_client: Any,
+    response_model: type[_ModelT],
+    system_prompt: str,
+    user_prompt: str,
+    model: str,
+    temperature: float = 0.2,
+) -> _ModelT:
+    """Invoke generate_structured_json on configured LLM client cleanly."""
+    if hasattr(llm_client, "generate_structured_json"):
+        return llm_client.generate_structured_json(
+            response_model=response_model,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            model=model,
+            temperature=temperature,
+        )
+    raise ValueError("Configured LLM client does not support structured JSON generation.")
+
+
 def format_chunks_context(chunks: Sequence[SearchHit]) -> str:
     """Wrap each retrieved chunk as <chunk id="..."> with provenance header and body text."""
     blocks: list[str] = []

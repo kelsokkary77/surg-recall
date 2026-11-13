@@ -115,10 +115,37 @@ CREATE TABLE IF NOT EXISTS illness_scripts (
     FOREIGN KEY (guideline_id) REFERENCES guidelines(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS surgical_cases (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    system TEXT NOT NULL,
+    search_keywords TEXT NOT NULL DEFAULT '',
+    is_custom INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 100,
+    created_at TEXT NOT NULL,
+    deleted_at TEXT NULL
+);
+
+CREATE TABLE IF NOT EXISTS case_checklists (
+    id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN ('preop', 'postop')),
+    response_json TEXT NOT NULL,
+    citations_json TEXT NOT NULL,
+    source_chunk_ids_json TEXT NOT NULL,
+    library_fingerprint TEXT NOT NULL DEFAULT '',
+    active_llm_model TEXT NULL,
+    generated_at TEXT NOT NULL,
+    UNIQUE (case_id, phase),
+    FOREIGN KEY (case_id) REFERENCES surgical_cases(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_chunks_guideline_page ON chunks(guideline_id, page_number);
 CREATE INDEX IF NOT EXISTS idx_guidelines_specialty ON guidelines(specialty);
 CREATE INDEX IF NOT EXISTS idx_recall_cards_status_due ON recall_cards(status, due_date);
 CREATE INDEX IF NOT EXISTS idx_illness_scripts_system ON illness_scripts(system, priority);
+CREATE INDEX IF NOT EXISTS idx_surgical_cases_system ON surgical_cases(system, sort_order);
+CREATE INDEX IF NOT EXISTS idx_case_checklists_case_phase ON case_checklists(case_id, phase);
 """
 
 
@@ -194,4 +221,5 @@ def init_db(db_path: Path) -> None:
             ("ai_feedback_json", "TEXT NULL"),
         ):
             _ensure_column(conn, "review_logs", col, ddl)
+        _ensure_column(conn, "case_checklists", "library_fingerprint", "TEXT NOT NULL DEFAULT ''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_recall_cards_script ON recall_cards(script_id)")
