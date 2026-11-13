@@ -114,7 +114,8 @@ def _normalize_whitespace(text: str) -> str:
 
 def _normalize_header_footer_key(text: str) -> str:
     collapsed = _normalize_whitespace(text).lower()
-    return re.sub(r"\d+", "#", collapsed)
+    norm = re.sub(r"\d+", "#", collapsed)
+    return re.sub(r"^(?:#\s*)+|(?:\s*#)+$", "", norm).strip()
 
 
 def _rect_intersection_area(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
@@ -362,6 +363,8 @@ def is_heading_line(
     clean = _normalize_whitespace(text)
     if not clean:
         return False
+    if clean.lower() in {"yes", "no", "true", "false"}:
+        return False
     alpha_chars = [c for c in clean if c.isalpha()]
     if len(alpha_chars) < 2:
         return False
@@ -461,6 +464,36 @@ def detect_running_headers_footers(
     drop_headers = {k for k, count in header_counts.items() if count > threshold}
     drop_footers = {k for k, count in footer_counts.items() if count > threshold}
     return drop_headers, drop_footers
+
+
+def detect_running_margin_watermarks(
+    pages_blocks: Sequence[list[tuple[float, float, float, float, str, int, int]]],
+    page_widths: Sequence[float],
+) -> set[str]:
+    """Identify recurring narrow left/right vertical margin watermarks (e.g. publisher stamps)."""
+    page_count = len(pages_blocks)
+    if page_count <= 1:
+        return set()
+
+    margin_counts: dict[str, int] = {}
+    for blocks, width in zip(pages_blocks, page_widths):
+        if width <= 0:
+            continue
+        seen_on_page: set[str] = set()
+        for x0, _y0, x1, _y1, text, _bno, btype in blocks:
+            if btype != 0:
+                continue
+            x_mid = (x0 + x1) / 2.0
+            blk_w = x1 - x0
+            if blk_w <= 0.08 * width and (x_mid <= 0.06 * width or x_mid >= 0.94 * width):
+                key = _normalize_header_footer_key(text)
+                if key:
+                    seen_on_page.add(key)
+        for key in seen_on_page:
+            margin_counts[key] = margin_counts.get(key, 0) + 1
+
+    threshold = page_count / 2.0
+    return {k for k, count in margin_counts.items() if count > threshold}
 
 
 def _chunk_single_section(
@@ -910,6 +943,7 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
 
         body_median_size = statistics.median(all_span_sizes) if all_span_sizes else 11.0
         drop_headers, drop_footers = detect_running_headers_footers(raw_pages_blocks, page_heights)
+        drop_margins = detect_running_margin_watermarks(raw_pages_blocks, page_widths)
 
         current_section_header = ""
         text_segments: list[TextSegment] = []
@@ -926,7 +960,7 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
             width = page_widths[page_idx]
             found_tables = page_tables[page_idx]
 
-            # Filter out running headers/footers first, then resolve column reading order
+            # Filter out running headers/footers and side-margin watermarks before reading order
             filtered_blocks: list[
                 tuple[tuple[float, float, float, float], str, list[tuple[str, float, bool]]]
             ] = []
@@ -934,10 +968,14 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
                 x0, y0, x1, y1 = bbox
                 key = _normalize_header_footer_key(raw_text)
                 y_mid = (y0 + y1) / 2.0
+                x_mid = (x0 + x1) / 2.0
                 if height > 0:
                     in_top = y_mid <= 0.08 * height or (y0 < 0.08 * height and y1 <= 0.12 * height)
                     in_bot = y_mid >= 0.92 * height or (y1 > 0.92 * height and y0 >= 0.88 * height)
                     if (in_top and key in drop_headers) or (in_bot and key in drop_footers):
+                        continue
+                if width > 0 and (x1 - x0) <= 0.08 * width:
+                    if (x_mid <= 0.06 * width or x_mid >= 0.94 * width) and key in drop_margins:
                         continue
                 filtered_blocks.append((bbox, raw_text, lines))
 

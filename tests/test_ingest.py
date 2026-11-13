@@ -495,3 +495,39 @@ class TestBackMatterAndCitationFiltering:
         assert "TG13 severity grading" not in joined
         assert "Chapter 2: Appendicitis Treatment" in joined
         assert "Laparoscopic appendectomy reduces" in joined
+
+    def test_drops_alternating_page_number_headers_side_watermarks_and_yes_no_labels(self) -> None:
+        assert is_heading_line("Yes", 20.0, True, 10.0) is False
+        assert is_heading_line("No", 20.0, True, 10.0) is False
+
+        doc = pymupdf.open()
+        for pg in range(4):
+            page = doc.new_page(width=595, height=842)
+            # Alternating odd/even page number side in running header
+            hdr = f"Surgical Journal 2024  {41 + pg}" if pg % 2 == 0 else f"{41 + pg}  Surgical Journal 2024"
+            page.insert_text((55, 32), hdr, fontsize=9, fontname="helv")
+            # Vertical publisher watermark along right edge
+            page.insert_text(
+                (582, 700),
+                "Downloaded from publisher watermark license terms",
+                fontsize=6,
+                fontname="helv",
+                rotate=90,
+            )
+            page.insert_text((60, 100), "Clinical Recommendations", fontsize=14, fontname="hebo")
+            page.insert_textbox(
+                pymupdf.Rect(60, 130, 520, 260),
+                f"Page {pg + 1} cholecystectomy biliary imaging recommendation.",
+                fontsize=10,
+                fontname="helv",
+            )
+
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        _pc, pages_text, chunks, _rep = extract_pdf_document(pdf_bytes)
+        all_text = "\n".join(txt for _p, txt in pages_text)
+        assert "Surgical Journal 2024" not in all_text
+        assert "Downloaded from publisher watermark" not in all_text
+        assert all("Downloaded from" not in c.content for c in chunks)
+        assert any("biliary imaging recommendation" in c.content for c in chunks)

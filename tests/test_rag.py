@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import sqlite3
 
+import numpy as np
 import pytest
 
+from backend.db import db_session, init_db
 from backend.models import SearchHit
-from backend.rag import rrf_fuse, sanitize_fts_query
+from backend.rag import VectorIndexCache, rrf_fuse, sanitize_fts_query, vector_search
 
 
 class TestSanitizeFtsQuery:
@@ -96,3 +98,38 @@ class TestRRFFusion:
         assert by_id["c2"].cosine_score == 0.92
         assert by_id["c2"].bm25_rank == 2
         assert by_id["c2"].vector_rank == 1
+
+
+class TestVectorMinCosineThreshold:
+    def test_filters_out_unrelated_low_cosine_chunks(self, tmp_path) -> None:
+        db_path = tmp_path / "rag_threshold.db"
+        init_db(db_path)
+        weak_vec = np.array([0.52, np.sqrt(1.0 - 0.52**2), 0.0], dtype=np.float32).tobytes()
+        strong_vec = np.array([0.78, np.sqrt(1.0 - 0.78**2), 0.0], dtype=np.float32).tobytes()
+        with db_session(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO guidelines (id, title, specialty, year, filename, page_count, chunk_count, embedding_model, report_json, created_at)
+                VALUES ('g1', 'Diverticulitis Guideline', 'General Surgery', 2020, 'div.pdf', 1, 2, 'gemini-embedding-001', '{}', '2026-01-01T00:00:00Z')
+                """
+            )
+            conn.execute(
+                "INSERT INTO chunks (id, guideline_id, page_number, section_header, kind, content, embedding) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("c_weak", "g1", 1, "Intro", "text", "Unrelated baseline similarity chunk.", weak_vec),
+            )
+            conn.execute(
+                "INSERT INTO chunks (id, guideline_id, page_number, section_header, kind, content, embedding) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("c_strong", "g1", 2, "Hartmann", "text", "Hartmann procedure vs primary anastomosis.", strong_vec),
+            )
+
+        cache = VectorIndexCache()
+        q_vec = [1.0, 0.0, 0.0]
+
+        with db_session(db_path) as conn:
+            # At min_cosine=0.62, weak off-topic chunk (~0.52) is filtered out
+            filtered = vector_search(conn, cache, q_vec, "gemini-embedding-001", min_cosine=0.62)
+            assert [h.chunk_id for h in filtered] == ["c_strong"]
+
+            # When no chunk passes min_cosine=0.85, returns empty list cleanly
+            empty = vector_search(conn, cache, q_vec, "gemini-embedding-001", min_cosine=0.85)
+            assert empty == []
