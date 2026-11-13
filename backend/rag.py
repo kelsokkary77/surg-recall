@@ -139,6 +139,146 @@ def sanitize_fts_query(raw_query: str) -> str:
     return " OR ".join(kept)
 
 
+_CONSULT_STATS_OR_UNIT_NOISE: frozenset[str] = frozenset(
+    {
+        "hr",
+        "bp",
+        "rr",
+        "ci",
+        "sd",
+        "vs",
+        "mm",
+        "cm",
+        "mg",
+        "dl",
+        "ml",
+        "bpm",
+        "mmhg",
+        "yr",
+        "yrs",
+        "yo",
+    }
+)
+
+_CONSULT_TOKEN_EXPANSIONS: dict[str, tuple[str, ...]] = {
+    "rt": ("right",),
+    "lt": ("left",),
+    "pod": ("postoperative",),
+    "wbc": ("WBC", "leukocytosis"),
+    "dysuria": ("dysuria", "urinary"),
+    "sbo": ("SBO", "small", "bowel", "obstruction"),
+    "cbd": ("CBD", "common", "bile", "duct", "choledocholithiasis"),
+    "acc": ("cholecystitis",),
+    "alcd": ("diverticulitis",),
+    "pid": ("pelvic", "inflammatory"),
+}
+
+_CONSULT_PHRASE_EXPANSIONS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (
+        re.compile(r"\b(?:rlq|rif|(?:right|rt)\s+(?:lower\s+quadrant|iliac\s+fossa))\b", re.IGNORECASE),
+        ("RLQ", "RIF", "iliac", "fossa"),
+    ),
+    (
+        re.compile(r"\b(?:llq|lif|(?:left|lt)\s+(?:lower\s+quadrant|iliac\s+fossa))\b", re.IGNORECASE),
+        ("LLQ", "LIF", "iliac", "fossa"),
+    ),
+    (
+        re.compile(r"\b(?:ruq|(?:right|rt)\s+upper\s+quadrant)\b", re.IGNORECASE),
+        ("RUQ", "biliary"),
+    ),
+    (
+        re.compile(r"\b(?:luq|(?:left|lt)\s+upper\s+quadrant)\b", re.IGNORECASE),
+        ("LUQ",),
+    ),
+)
+
+_CONSULT_AGE_SEX_RE = re.compile(r"^\d{1,3}[mf]$", re.IGNORECASE)
+
+
+def _extract_consult_vital_terms(raw_query: str) -> list[str]:
+    """Translate vitals values into clinical keywords so bare numbers/stats labels don't mislead BM25."""
+    extras: list[str] = []
+    for m in re.finditer(r"\bhr\s*[:=]?\s*(\d{2,3})\b", raw_query, re.IGNORECASE):
+        val = int(m.group(1))
+        if val >= 100:
+            extras.append("tachycardia")
+        elif val <= 50:
+            extras.append("bradycardia")
+    for m in re.finditer(r"\b(?:bp|sbp)\s*[:=]?\s*(\d{2,3})(?:/\d{2,3})?\b", raw_query, re.IGNORECASE):
+        if int(m.group(1)) < 90:
+            extras.extend(("hypotension", "shock"))
+    for m in re.finditer(r"\b(?:temp|temperature)\s*[:=]?\s*(\d{2}(?:\.\d+)?)\b", raw_query, re.IGNORECASE):
+        if float(m.group(1)) >= 38.0:
+            extras.append("fever")
+    for m in re.finditer(r"\bwbc\s*[:=]?\s*(\d+(?:\.\d+)?)\b", raw_query, re.IGNORECASE):
+        val = float(m.group(1))
+        if val >= 11.0 or val < 4.0:
+            extras.append("leukocytosis")
+    return extras
+
+
+def build_consult_fts_query(raw_query: str) -> str:
+    """
+    Build a safer clinical FTS5 OR-query from a de-identified consult vignette.
+
+    Strips bare vitals/age integers and statistical acronyms (`HR`, `RR`, `CI`) that
+    frequently match research tables, translates clinical shorthand (`RT` -> `right`,
+    `HR >= 100` -> `tachycardia`), and expands anatomical quadrant abbreviations.
+    """
+    if not raw_query or not raw_query.strip():
+        return ""
+
+    # Strip boilerplate "CT findings:" label word while keeping the modality token
+    normalized = re.sub(
+        r"\b(ct|us|ultrasound|mri)\s+findings\s*:",
+        r"\1 ",
+        raw_query,
+        flags=re.IGNORECASE,
+    )
+
+    kept: list[str] = []
+    seen: set[str] = set()
+
+    def _add_token(tok: str) -> None:
+        lower = tok.lower()
+        is_short_upper = tok.isupper() and any(c.isalpha() for c in tok) and len(tok) <= 6
+        key = tok if is_short_upper else lower
+        if key not in seen:
+            seen.add(key)
+            kept.append(f'"{tok}"')
+
+    raw_tokens = re.findall(r"[A-Za-z0-9]+", normalized)
+    for tok in raw_tokens:
+        lower = tok.lower()
+        is_short_upper = tok.isupper() and any(c.isalpha() for c in tok) and len(tok) <= 6
+
+        if lower in FTS_OPERATORS or lower in _CONSULT_STATS_OR_UNIT_NOISE:
+            continue
+        if tok.isdigit() or _CONSULT_AGE_SEX_RE.match(tok):
+            continue
+        if tok.islower() and len(tok) <= 2:
+            continue
+        if lower in STOPWORDS and not (is_short_upper and lower == "us"):
+            continue
+
+        expansions = _CONSULT_TOKEN_EXPANSIONS.get(lower)
+        if expansions:
+            for exp in expansions:
+                _add_token(exp)
+        else:
+            _add_token(tok)
+
+    for extra in _extract_consult_vital_terms(normalized):
+        _add_token(extra)
+
+    for pattern, phrase_tokens in _CONSULT_PHRASE_EXPANSIONS:
+        if pattern.search(normalized):
+            for pt in phrase_tokens:
+                _add_token(pt)
+
+    return " OR ".join(kept)
+
+
 @dataclass
 class CachedVectorIndex:
     """In-memory normalized float32 embedding matrix and parallel chunk metadata."""
@@ -423,6 +563,97 @@ class ConsultRetrievalResult:
     retrieval_warning: Optional[str] = None
 
 
+_MANAGEMENT_FTS_QUERY = (
+    '"antibiotic" OR "antibiotics" OR "operative" OR "laparoscopic" '
+    'OR "surgery" OR "drainage" OR "treatment" OR "therapy"'
+)
+
+
+def _enrich_with_dominant_management_chunks(
+    conn: sqlite3.Connection,
+    fused_hits: list[SearchHit],
+    top_k: int,
+) -> list[SearchHit]:
+    """Ensure symptom-led queries also surface treatment/operative chunks from the primary guideline."""
+    if top_k < 6 or len(fused_hits) < 2:
+        return fused_hits
+
+    counts: dict[str, int] = {}
+    for hit in fused_hits[:5]:
+        counts[hit.guideline_id] = counts.get(hit.guideline_id, 0) + 1
+    dominant_gid = max(counts, key=lambda gid: counts[gid])
+    if counts[dominant_gid] < 2:
+        return fused_hits
+
+    reserve_slots = 2
+    primary_keep = max(1, top_k - reserve_slots)
+    primary = list(fused_hits[:primary_keep])
+    seen_ids = {h.chunk_id for h in primary}
+
+    rows = conn.execute(
+        """
+        SELECT
+            c.id AS chunk_id,
+            c.guideline_id,
+            g.title AS guideline_title,
+            g.specialty,
+            g.year,
+            c.page_number,
+            c.section_header,
+            c.kind,
+            c.content,
+            -bm25(chunks_fts) AS bm25_score
+        FROM chunks_fts
+        JOIN chunks c ON c.id = chunks_fts.chunk_id
+        JOIN guidelines g ON g.id = c.guideline_id
+        WHERE chunks_fts MATCH ?
+          AND c.guideline_id = ?
+          AND c.page_number > 1
+          AND LENGTH(c.content) >= 250
+          AND c.content NOT LIKE '%| Key questions |%'
+        ORDER BY bm25(chunks_fts) ASC
+        LIMIT 6
+        """,
+        (_MANAGEMENT_FTS_QUERY, dominant_gid),
+    ).fetchall()
+
+    tail_by_id = {h.chunk_id: h for h in fused_hits[primary_keep:]}
+    additions: list[SearchHit] = []
+    for r in rows:
+        cid = r["chunk_id"]
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        if cid in tail_by_id:
+            additions.append(tail_by_id[cid])
+        else:
+            additions.append(
+                SearchHit(
+                    chunk_id=cid,
+                    guideline_id=r["guideline_id"],
+                    guideline_title=r["guideline_title"],
+                    specialty=r["specialty"],
+                    year=int(r["year"]),
+                    page_number=int(r["page_number"]),
+                    section_header=r["section_header"],
+                    kind=r["kind"],
+                    content=r["content"],
+                    bm25_score=round(float(r["bm25_score"]), 6),
+                )
+            )
+        if len(additions) >= reserve_slots:
+            break
+
+    result = primary + additions
+    for h in fused_hits[primary_keep:]:
+        if len(result) >= top_k:
+            break
+        if h.chunk_id not in seen_ids:
+            seen_ids.add(h.chunk_id)
+            result.append(h)
+    return result[:top_k]
+
+
 def consult_retrieve(
     conn: sqlite3.Connection,
     index_cache: VectorIndexCache,
@@ -437,7 +668,7 @@ def consult_retrieve(
     clean_query = query.strip()
     top_k = max(1, settings.top_k)
     candidate_limit = 15
-    sanitized = sanitize_fts_query(clean_query)
+    sanitized = build_consult_fts_query(clean_query)
     re_index_notices = get_reindexed_notices(conn, settings.embedding_model)
 
     if not clean_query:
@@ -496,6 +727,14 @@ def consult_retrieve(
             else h
             for h in fused_hits
         ]
+
+    in_scope_for_enrichment = (
+        retrieval_warning is not None
+        or settings.min_cosine <= 0.0
+        or (best_cosine is not None and best_cosine >= settings.min_cosine)
+    )
+    if fused_hits and in_scope_for_enrichment:
+        fused_hits = _enrich_with_dominant_management_chunks(conn, fused_hits, top_k=top_k)
 
     return ConsultRetrievalResult(
         retrieved_chunks=fused_hits,

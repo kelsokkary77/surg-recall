@@ -74,6 +74,16 @@ function priorityBadgeClass(priority: string): string {
   return "bg-slate-800 text-slate-300 border-slate-700";
 }
 
+function priorityTooltip(priority: string): string {
+  if (priority === "STAT") {
+    return "STAT (Immediate / minutes): life-, limb-, or organ-threatening emergency or critical bedside point-of-care check";
+  }
+  if (priority === "Urgent") {
+    return "Urgent (Within hours / acute ED): timely labs and diagnostic imaging guiding acute management";
+  }
+  return "Routine: non-urgent baseline, culture follow-up, or delayed check";
+}
+
 function UngroundedBadge() {
   return (
     <span className="inline-flex items-center text-[11px] font-medium px-2 py-0.5 rounded-md bg-slate-700/70 text-slate-300 border border-slate-600">
@@ -485,10 +495,25 @@ export function ConsultTab() {
           {/* Discriminating Workup */}
           {result.discriminating_workup.length > 0 && (
             <section className="bg-surface border border-borderSubtle rounded-2xl p-4 space-y-3">
-              <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                <Stethoscope className="w-4 h-4 text-sky-400" />
-                Discriminating Workup ({result.discriminating_workup.length})
-              </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                  <Stethoscope className="w-4 h-4 text-sky-400" />
+                  Discriminating Workup ({result.discriminating_workup.length})
+                </h3>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                  <span>
+                    <strong className="text-rose-300">STAT</strong> = Immediate (minutes)
+                  </span>
+                  <span>•</span>
+                  <span>
+                    <strong className="text-amber-300">Urgent</strong> = Same-ED / hours
+                  </span>
+                  <span>•</span>
+                  <span>
+                    <strong className="text-slate-300">Routine</strong> = Non-urgent
+                  </span>
+                </div>
+              </div>
               <div className="space-y-2.5">
                 {result.discriminating_workup.map((item, idx) => (
                   <article
@@ -499,7 +524,8 @@ export function ConsultTab() {
                       <div className="font-semibold text-sm text-white">{item.test}</div>
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
-                          className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border ${priorityBadgeClass(
+                          title={priorityTooltip(item.priority)}
+                          className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border cursor-help ${priorityBadgeClass(
                             item.priority
                           )}`}
                         >

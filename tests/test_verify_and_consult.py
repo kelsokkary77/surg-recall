@@ -582,6 +582,114 @@ class TestConsultEndpointAndFloor:
         assert "Guideline: WSES 2020 | Page: 4 | Section: Management (your note)" in ctx
         assert ctx.endswith("Check CBD diameter before LC.\n</chunk>")
 
+    def test_consult_fts_query_cleans_vitals_and_expands_shorthand(self) -> None:
+        from backend.rag import build_consult_fts_query
+
+        fts = build_consult_fts_query("19 , RT lower quadrant pain , fever , dysuria, HR 110")
+        assert '"19"' not in fts
+        assert '"110"' not in fts
+        assert '"HR"' not in fts
+        for expected in ('"right"', '"tachycardia"', '"RLQ"', '"RIF"', '"urinary"', '"fever"'):
+            assert expected in fts
+
+    def test_consult_bm25_ignores_hazard_ratio_and_enriches_management(self, tmp_path: Path) -> None:
+        from backend.rag import VectorIndexCache, consult_retrieve
+
+        db_path = tmp_path / "consult_bm25.db"
+        init_db(db_path)
+        seed_rows = [
+            (
+                "hernia_hr",
+                "g_hernia",
+                14,
+                "Mesh Recurrence",
+                "text",
+                "Multivariable Cox regression showed HR 1.45 and HR 2.10 for chronic pain 19 months after mesh repair.",
+            ),
+            (
+                "hernia_stats_only",
+                "g_hernia",
+                15,
+                "Hazard Ratios",
+                "text",
+                "Subgroup analysis HR 1.80 at 19 weeks follow-up for recurrence.",
+            ),
+            (
+                "app_dx1",
+                "g_app",
+                2,
+                "Clinical Diagnosis",
+                "text",
+                "Right lower quadrant pain and RLQ tenderness with fever suggest acute appendicitis.",
+            ),
+            (
+                "app_dx2",
+                "g_app",
+                3,
+                "Differential",
+                "text",
+                "In young patients with RIF pain, fever, and tachycardia, consider acute appendicitis and urinary causes.",
+            ),
+            (
+                "app_mgmt",
+                "g_app",
+                8,
+                "Recommendations",
+                "table",
+                (
+                    "Recommendation 2.3: In non-operative management, administer initial intravenous antibiotics "
+                    "followed by oral step-down based on clinical condition. Recommendation 3.1: Plan laparoscopic "
+                    "appendectomy within 24 hours for uncomplicated acute appendicitis without delaying surgery."
+                ),
+            ),
+        ]
+        with db_session(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO guidelines (id, title, specialty, year, filename, page_count, chunk_count, embedding_model, report_json, created_at)
+                VALUES
+                    ('g_app', 'WSES 2020 Appendicitis', 'General Surgery', 2020, 'app.pdf', 10, 3, 'embed-v1', '{}', '2026-01-01T00:00:00Z'),
+                    ('g_hernia', 'HerniaSurge 2023', 'General Surgery', 2023, 'hernia.pdf', 15, 1, 'embed-v1', '{}', '2026-01-01T00:00:00Z')
+                """
+            )
+            conn.executemany(
+                """
+                INSERT INTO chunks (id, guideline_id, page_number, section_header, kind, content, embedding)
+                VALUES (?, ?, ?, ?, ?, ?, NULL)
+                """,
+                seed_rows,
+            )
+            conn.executemany(
+                "INSERT INTO chunks_fts (chunk_id, content, section_header) VALUES (?, ?, ?)",
+                [(r[0], r[5], r[3]) for r in seed_rows],
+            )
+
+        settings = Settings(
+            llm_base_url="https://api.deepseek.com/v1",
+            llm_api_key="llm-key",
+            llm_model="deepseek-flash",
+            embedding_model="embed-v1",
+            app_token="secret-token",
+            min_cosine=0.0,
+            top_k=8,
+            data_dir=tmp_path / "data",
+            frontend_dist=tmp_path / "dist",
+        )
+        cache = VectorIndexCache()
+        with db_session(db_path) as conn:
+            res = consult_retrieve(
+                conn=conn,
+                index_cache=cache,
+                query="19 , RT lower quadrant pain , fever , dysuria, HR 110",
+                settings=settings,
+                embedding_client=None,
+            )
+
+        ids = [h.chunk_id for h in res.retrieved_chunks]
+        assert "hernia_stats_only" not in ids
+        assert set(ids[:2]) == {"app_dx1", "app_dx2"}
+        assert "app_mgmt" in ids
+
 
 class TestEvaluationHarness:
     def test_eval_skips_examples_computes_metrics_and_suggests_min_cosine(self, tmp_path: Path) -> None:
