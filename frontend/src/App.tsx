@@ -5,6 +5,7 @@ import { CasesTab } from "./components/CasesTab";
 import { ConsultTab } from "./components/ConsultTab";
 import { LibraryTab } from "./components/LibraryTab";
 import { TokenGate } from "./components/TokenGate";
+import { ThemeToggle } from "./components/ThemeToggle";
 import { TrainTab } from "./components/TrainTab";
 
 type TabId = "consult" | "cases" | "train" | "library";
@@ -113,6 +114,8 @@ export function App() {
               {online ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
               {online ? "Online" : "Offline"}
             </span>
+
+            <ThemeToggle />
 
             <button
               type="button"

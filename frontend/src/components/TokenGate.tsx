@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { KeyRound, ShieldAlert } from "lucide-react";
 import { ApiError, fetchHealth, setStoredToken } from "../api";
+import { ThemeToggle } from "./ThemeToggle";
 
 interface TokenGateProps {
   onAuthenticated: () => void;
@@ -41,14 +42,17 @@ export function TokenGate({ onAuthenticated, initialError }: TokenGateProps) {
   return (
     <div className="min-h-screen bg-bg text-slate-100 flex flex-col justify-between px-5 py-8 safe-top safe-bottom">
       <div className="max-w-md w-full mx-auto my-auto bg-surface border border-borderSubtle rounded-2xl p-6 shadow-2xl">
-        <div className="flex items-center gap-3 mb-4">
-          <div className="w-11 h-11 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400">
-            <KeyRound className="w-5 h-5" />
+        <div className="flex items-start justify-between gap-3 mb-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-11 h-11 shrink-0 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400">
+              <KeyRound className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-xl font-bold tracking-tight text-white">SurgRecall</h1>
+              <p className="text-xs text-slate-400">Single-user surgical guideline recall aid</p>
+            </div>
           </div>
-          <div>
-            <h1 className="text-xl font-bold tracking-tight text-white">SurgRecall</h1>
-            <p className="text-xs text-slate-400">Single-user surgical guideline recall aid</p>
-          </div>
+          <ThemeToggle />
         </div>
 
         <p className="text-sm text-slate-300 mb-5 leading-relaxed">

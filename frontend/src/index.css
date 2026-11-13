@@ -4,13 +4,175 @@
 
 :root {
   color-scheme: dark;
+  --color-bg: 9 13 20;
+  --color-surface: 17 24 36;
+  --color-surface-elevated: 24 34 51;
+  --color-border-subtle: 37 50 72;
+  --color-accent: 56 189 248;
+  --color-accent-bright: 125 211 252;
+}
+
+html.light {
+  color-scheme: light;
+  --color-bg: 244 247 251;
+  --color-surface: 255 255 255;
+  --color-surface-elevated: 238 243 249;
+  --color-border-subtle: 203 213 225;
+  --color-accent: 2 132 199;
+  --color-accent-bright: 3 105 161;
 }
 
 html,
 body,
 #root {
   height: 100%;
-  background-color: #090d14;
+  background-color: rgb(var(--color-bg));
+}
+
+/* Light-mode contrast adjustments for utility shades authored against dark cards. */
+html.light .text-white:not(.bg-rose-600),
+html.light .hover\:text-white:hover {
+  color: #0f172a;
+}
+
+html.light .bg-rose-600.text-white {
+  color: #ffffff;
+}
+
+html.light .text-slate-100 {
+  color: #0f172a;
+}
+
+html.light .text-slate-200 {
+  color: #1e293b;
+}
+
+html.light .text-slate-300 {
+  color: #334155;
+}
+
+html.light .text-slate-400 {
+  color: #475569;
+}
+
+html.light .text-slate-500 {
+  color: #526075;
+}
+
+html.light .placeholder-slate-500::placeholder {
+  color: #64748b;
+}
+
+html.light .bg-slate-900\/90 {
+  background-color: rgb(241 245 249 / 0.95);
+}
+
+html.light .bg-slate-800 {
+  background-color: #e2e8f0;
+}
+
+html.light .bg-slate-700,
+html.light .bg-slate-700\/70,
+html.light .bg-slate-700\/80,
+html.light .hover\:bg-slate-700:hover,
+html.light .hover\:bg-slate-700\/70:hover {
+  background-color: #dbe4f0;
+}
+
+html.light .border-slate-700,
+html.light .border-slate-600,
+html.light .border-slate-500 {
+  border-color: #cbd5e1;
+}
+
+html.light .bg-rose-950\/50,
+html.light .bg-rose-950\/60,
+html.light .hover\:bg-rose-950\/50:hover {
+  background-color: rgb(255 228 230 / 0.75);
+}
+
+html.light .border-rose-800,
+html.light .border-rose-800\/60 {
+  border-color: #fda4af;
+}
+
+html.light .bg-amber-950\/60 {
+  background-color: rgb(254 243 199 / 0.75);
+}
+
+html.light .bg-emerald-950\/60 {
+  background-color: rgb(209 250 229 / 0.7);
+}
+
+html.light .border-emerald-700 {
+  border-color: #6ee7b7;
+}
+
+html.light .text-sky-200,
+html.light .text-sky-300,
+html.light .hover\:text-sky-300:hover {
+  color: #0369a1;
+}
+
+html.light .text-sky-300\/80 {
+  color: rgb(3 105 161 / 0.85);
+}
+
+html.light .text-sky-400 {
+  color: #0284c7;
+}
+
+html.light .selection\:text-sky-100::selection,
+html.light.selection\:text-sky-100::selection {
+  color: #0c4a6e;
+}
+
+html.light .text-emerald-100,
+html.light .text-emerald-200,
+html.light .text-emerald-300 {
+  color: #065f46;
+}
+
+html.light .text-emerald-400 {
+  color: #047857;
+}
+
+html.light .text-amber-100,
+html.light .text-amber-200,
+html.light .text-amber-300 {
+  color: #92400e;
+}
+
+html.light .text-amber-200\/90 {
+  color: rgb(146 64 14 / 0.9);
+}
+
+html.light .text-amber-400 {
+  color: #b45309;
+}
+
+html.light .text-rose-100,
+html.light .text-rose-200,
+html.light .text-rose-300,
+html.light .hover\:text-rose-300:hover {
+  color: #9f1239;
+}
+
+html.light .text-rose-100\/90 {
+  color: rgb(159 18 57 / 0.92);
+}
+
+html.light .text-rose-400 {
+  color: #be123c;
+}
+
+html.light .text-violet-200,
+html.light .text-violet-300 {
+  color: #6d28d9;
+}
+
+html.light .text-purple-300 {
+  color: #7e22ce;
 }
 
 .safe-top {
