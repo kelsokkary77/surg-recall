@@ -20,13 +20,23 @@ class Settings:
     llm_api_key: str
     llm_model: str
     embedding_model: str
-    app_token: str
-    host: str
-    port: int
-    min_cosine: float
-    top_k: int
-    data_dir: Path
-    frontend_dist: Path
+    embedding_base_url: str = ""
+    embedding_api_key: str = ""
+    app_token: str = ""
+    host: str = "127.0.0.1"
+    port: int = 8000
+    min_cosine: float = 0.0
+    top_k: int = 5
+    data_dir: Path = Path("data")
+    frontend_dist: Path = Path("frontend/dist")
+
+    @property
+    def effective_embedding_base_url(self) -> str:
+        return self.embedding_base_url or self.llm_base_url
+
+    @property
+    def effective_embedding_api_key(self) -> str:
+        return self.embedding_api_key or self.llm_api_key
 
     @property
     def db_path(self) -> Path:
@@ -54,6 +64,8 @@ def get_settings() -> Settings:
         llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
         llm_model=os.getenv("LLM_MODEL", "gpt-4o-mini").strip(),
         embedding_model=os.getenv("EMBEDDING_MODEL", "text-embedding-3-small").strip(),
+        embedding_base_url=os.getenv("EMBEDDING_BASE_URL", "").strip(),
+        embedding_api_key=os.getenv("EMBEDDING_API_KEY", "").strip(),
         app_token=os.getenv("APP_TOKEN", "").strip(),
         host=os.getenv("HOST", "127.0.0.1").strip() or "127.0.0.1",
         port=int(os.getenv("PORT", "8000")),

@@ -31,7 +31,7 @@ class OpenAIEmbeddingClient:
     def __init__(self, api_key: str, base_url: str | None = None) -> None:
         if not api_key:
             raise ValueError(
-                "LLM_API_KEY is not configured. Set LLM_API_KEY in .env before uploading guidelines or running vector search."
+                "No embedding API key configured. Set EMBEDDING_API_KEY (or LLM_API_KEY) in .env before uploading guidelines or running vector search."
             )
         from openai import OpenAI
 

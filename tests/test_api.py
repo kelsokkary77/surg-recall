@@ -209,3 +209,24 @@ class TestApiAuthAndLifecycle:
 
         api_missing = client.get("/api/nonexistent", headers={"X-App-Token": "super-secret-token"})
         assert api_missing.status_code == 404
+
+    def test_embedding_settings_fallback_and_override(self) -> None:
+        base = Settings(
+            llm_base_url="https://api.deepseek.com/v1",
+            llm_api_key="ds-key",
+            llm_model="deepseek-flash",
+            embedding_model="gemini-embedding-001",
+        )
+        assert base.effective_embedding_base_url == "https://api.deepseek.com/v1"
+        assert base.effective_embedding_api_key == "ds-key"
+
+        split = Settings(
+            llm_base_url="https://api.deepseek.com/v1",
+            llm_api_key="ds-key",
+            llm_model="deepseek-flash",
+            embedding_model="gemini-embedding-001",
+            embedding_base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            embedding_api_key="gem-key",
+        )
+        assert split.effective_embedding_base_url == "https://generativelanguage.googleapis.com/v1beta/openai/"
+        assert split.effective_embedding_api_key == "gem-key"

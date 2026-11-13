@@ -46,8 +46,8 @@ def get_embedding_client(settings: Settings = Depends(get_app_settings)) -> Embe
     """Default dependency producing an OpenAI-compatible embedding client."""
     try:
         return OpenAIEmbeddingClient(
-            api_key=settings.llm_api_key,
-            base_url=settings.llm_base_url or None,
+            api_key=settings.effective_embedding_api_key,
+            base_url=settings.effective_embedding_base_url or None,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -57,12 +57,13 @@ def get_embedding_client(settings: Settings = Depends(get_app_settings)) -> Embe
 
 
 def get_optional_embedding_client(settings: Settings = Depends(get_app_settings)) -> Optional[EmbeddingClient]:
-    """Return an embedding client if LLM_API_KEY is configured, else None."""
-    if not settings.llm_api_key:
+    """Return an embedding client if EMBEDDING_API_KEY or LLM_API_KEY is configured, else None."""
+    api_key = settings.effective_embedding_api_key
+    if not api_key:
         return None
     return OpenAIEmbeddingClient(
-        api_key=settings.llm_api_key,
-        base_url=settings.llm_base_url or None,
+        api_key=api_key,
+        base_url=settings.effective_embedding_base_url or None,
     )
 
 
@@ -363,7 +364,7 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
             if q.strip() and cached.matrix.size > 0 and embedding_client is None:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="LLM_API_KEY is not configured; cannot embed search query for vector search.",
+                    detail="EMBEDDING_API_KEY (or LLM_API_KEY) is not configured; cannot embed search query for vector search.",
                 )
             return hybrid_search(
                 conn=conn,
