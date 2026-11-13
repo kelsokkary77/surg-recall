@@ -1,0 +1,588 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from "react";
+import {
+  AlertTriangle,
+  BookOpen,
+  Eye,
+  FileUp,
+  Loader2,
+  Search,
+  Trash2
+} from "lucide-react";
+import { deleteGuideline, fetchGuidelines, searchGuidelines, uploadGuideline } from "../api";
+import type { GuidelineSummary, SearchHit, SearchResponse } from "../types";
+import { PageInspector } from "./PageInspector";
+
+const SPECIALTY_PRESETS = [
+  "General Surgery",
+  "Biliary / HPB",
+  "Colorectal",
+  "Emergency / Acute Care",
+  "Trauma",
+  "Hernia",
+  "Upper GI",
+  "Endocrine",
+  "Breast"
+];
+
+export function LibraryTab() {
+  const [guidelines, setGuidelines] = useState<GuidelineSummary[]>([]);
+  const [activeEmbeddingModel, setActiveEmbeddingModel] = useState<string>("");
+  const [loadingList, setLoadingList] = useState<boolean>(true);
+  const [listError, setListError] = useState<string | null>(null);
+
+  // Upload state
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [title, setTitle] = useState("");
+  const [specialty, setSpecialty] = useState("General Surgery");
+  const [year, setYear] = useState<string>(String(new Date().getFullYear()));
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Delete confirm state
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  // Inspector state
+  const [inspectGuideline, setInspectGuideline] = useState<GuidelineSummary | null>(null);
+
+  // Search test state
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchSpecialty, setSearchSpecialty] = useState("all");
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchResult, setSearchResult] = useState<SearchResponse | null>(null);
+  const [searchTab, setSearchTab] = useState<"fused" | "bm25" | "vector">("fused");
+
+  const loadGuidelines = useCallback(async () => {
+    setLoadingList(true);
+    setListError(null);
+    try {
+      const res = await fetchGuidelines();
+      setGuidelines(res.guidelines);
+      setActiveEmbeddingModel(res.embedding_model);
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : "Failed to load guidelines.");
+    } finally {
+      setLoadingList(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadGuidelines();
+  }, [loadGuidelines]);
+
+  const availableSpecialties = useMemo(() => {
+    const set = new Set<string>(guidelines.map((g) => g.specialty));
+    return Array.from(set).sort();
+  }, [guidelines]);
+
+  function handlePickedFile(file: File | undefined) {
+    if (!file) return;
+    setSelectedFile(file);
+    setUploadError(null);
+    setUploadSuccess(null);
+    if (!title.trim()) {
+      const base = file.name.replace(/\.pdf$/i, "").replace(/[_-]+/g, " ").trim();
+      setTitle(base);
+    }
+  }
+
+  function handleDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragActive(false);
+    const file = e.dataTransfer.files?.[0];
+    handlePickedFile(file);
+  }
+
+  async function handleUpload(e: FormEvent) {
+    e.preventDefault();
+    if (!selectedFile) {
+      setUploadError("Select a PDF file first.");
+      return;
+    }
+    if (!title.trim()) {
+      setUploadError("Enter a guideline title.");
+      return;
+    }
+    const parsedYear = Number.parseInt(year, 10);
+    if (Number.isNaN(parsedYear) || parsedYear < 1950 || parsedYear > 2100) {
+      setUploadError("Enter a valid publication year.");
+      return;
+    }
+
+    setUploading(true);
+    setUploadError(null);
+    setUploadSuccess(null);
+    try {
+      const created = await uploadGuideline({
+        file: selectedFile,
+        title: title.trim(),
+        specialty: specialty.trim() || "General Surgery",
+        year: parsedYear
+      });
+      setSelectedFile(null);
+      setTitle("");
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      setUploadSuccess(
+        `Indexed "${created.title}" (${created.page_count} pages, ${created.chunk_count} chunks).`
+      );
+      await loadGuidelines();
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : "Upload failed.");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function handleDelete(id: string) {
+    setDeletingId(id);
+    try {
+      await deleteGuideline(id);
+      setConfirmDeleteId(null);
+      await loadGuidelines();
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : "Failed to delete guideline.");
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+  async function handleSearch(e: FormEvent) {
+    e.preventDefault();
+    if (!searchQuery.trim()) return;
+    setSearching(true);
+    setSearchError(null);
+    try {
+      const res = await searchGuidelines(searchQuery, searchSpecialty);
+      setSearchResult(res);
+    } catch (err) {
+      setSearchError(err instanceof Error ? err.message : "Search failed.");
+    } finally {
+      setSearching(false);
+    }
+  }
+
+  const activeHits: SearchHit[] = useMemo(() => {
+    if (!searchResult) return [];
+    if (searchTab === "bm25") return searchResult.bm25_hits;
+    if (searchTab === "vector") return searchResult.vector_hits;
+    return searchResult.fused_hits;
+  }, [searchResult, searchTab]);
+
+  return (
+    <div className="space-y-5">
+      {/* Search Test Bar */}
+      <section className="bg-surface border border-borderSubtle rounded-2xl p-4 space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-bold text-white flex items-center gap-2">
+            <Search className="w-4 h-4 text-sky-400" />
+            Hybrid Search Test (BM25 + Vector + RRF)
+          </h2>
+          {activeEmbeddingModel && (
+            <span className="text-[11px] font-mono text-slate-400 truncate max-w-[160px]">
+              {activeEmbeddingModel}
+            </span>
+          )}
+        </div>
+
+        <form onSubmit={handleSearch} className="space-y-2.5">
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Test retrieval (e.g. CBD stone, Tokyo Grade II, mesh hernia)..."
+              className="flex-1 h-12 px-3.5 rounded-xl bg-bg border border-borderSubtle text-slate-100 placeholder-slate-500 text-sm focus:outline-none focus:border-sky-400"
+            />
+            <select
+              aria-label="Filter by specialty"
+              value={searchSpecialty}
+              onChange={(e) => setSearchSpecialty(e.target.value)}
+              className="h-12 px-3 rounded-xl bg-bg border border-borderSubtle text-slate-100 text-sm focus:outline-none focus:border-sky-400"
+            >
+              <option value="all">All specialties</option>
+              {availableSpecialties.map((sp) => (
+                <option key={sp} value={sp}>
+                  {sp}
+                </option>
+              ))}
+            </select>
+            <button
+              type="submit"
+              disabled={searching || !searchQuery.trim()}
+              className="h-12 px-5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-sm shrink-0"
+            >
+              {searching ? "Searching..." : "Search"}
+            </button>
+          </div>
+        </form>
+
+        {searchError && (
+          <div className="rounded-xl bg-rose-950/60 border border-rose-800 px-3 py-2 text-xs text-rose-200">
+            {searchError}
+          </div>
+        )}
+
+        {searchResult && (
+          <div className="space-y-3 pt-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+              <span>
+                FTS5 query:{" "}
+                <code className="text-sky-300 bg-bg px-1.5 py-0.5 rounded">
+                  {searchResult.sanitized_fts_query || "(empty)"}
+                </code>
+              </span>
+
+              <div className="flex rounded-xl bg-bg border border-borderSubtle p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setSearchTab("fused")}
+                  className={`px-2.5 py-1 rounded-lg font-medium ${
+                    searchTab === "fused" ? "bg-sky-500 text-slate-950" : "text-slate-300"
+                  }`}
+                >
+                  RRF ({searchResult.fused_hits.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSearchTab("bm25")}
+                  className={`px-2.5 py-1 rounded-lg font-medium ${
+                    searchTab === "bm25" ? "bg-sky-500 text-slate-950" : "text-slate-300"
+                  }`}
+                >
+                  BM25 ({searchResult.bm25_hits.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSearchTab("vector")}
+                  className={`px-2.5 py-1 rounded-lg font-medium ${
+                    searchTab === "vector" ? "bg-sky-500 text-slate-950" : "text-slate-300"
+                  }`}
+                >
+                  Vector ({searchResult.vector_hits.length})
+                </button>
+              </div>
+            </div>
+
+            {searchResult.re_index_needed_guidelines.length > 0 && (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-500/40 px-3 py-2 text-xs text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+                <span>
+                  Excluded from vector search (re-index needed):{" "}
+                  {searchResult.re_index_needed_guidelines.map((g) => g.title).join(", ")}
+                </span>
+              </div>
+            )}
+
+            {activeHits.length === 0 ? (
+              <p className="text-xs text-slate-400 py-2">No matching chunks found in this ranking.</p>
+            ) : (
+              <div className="space-y-2.5">
+                {activeHits.map((hit, idx) => (
+                  <article
+                    key={`${searchTab}-${hit.chunk_id}`}
+                    className="rounded-xl bg-bg border border-borderSubtle p-3 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-semibold text-white">
+                        #{idx + 1} • {hit.guideline_title}{" "}
+                        <span className="text-slate-400 font-normal">
+                          (p.{hit.page_number}
+                          {hit.section_header ? ` • ${hit.section_header}` : ""})
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                        <span className="px-1.5 py-0.5 rounded bg-surfaceElevated text-slate-300 border border-borderSubtle">
+                          {hit.kind}
+                        </span>
+                        {hit.rrf_score !== null && (
+                          <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300">
+                            RRF {hit.rrf_score.toFixed(4)}
+                          </span>
+                        )}
+                        {hit.bm25_score !== null && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
+                            BM25 {hit.bm25_score.toFixed(3)}
+                          </span>
+                        )}
+                        {hit.cosine_score !== null && (
+                          <span className="px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300">
+                            Cos {hit.cosine_score.toFixed(3)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-xs text-slate-300 whitespace-pre-wrap leading-relaxed line-clamp-6">
+                      {hit.content}
+                    </p>
+                  </article>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Drag-and-Drop PDF Upload */}
+      <section className="bg-surface border border-borderSubtle rounded-2xl p-4 space-y-4">
+        <h2 className="text-sm font-bold text-white flex items-center gap-2">
+          <FileUp className="w-4 h-4 text-sky-400" />
+          Upload Guideline PDF
+        </h2>
+
+        <form onSubmit={handleUpload} className="space-y-3">
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragActive(true);
+            }}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={handleDrop}
+            onClick={() => fileInputRef.current?.click()}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                fileInputRef.current?.click();
+              }
+            }}
+            className={`cursor-pointer rounded-2xl border-2 border-dashed p-5 text-center transition-colors ${
+              dragActive
+                ? "border-sky-400 bg-sky-500/10"
+                : "border-borderSubtle bg-bg hover:border-slate-500"
+            }`}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="application/pdf,.pdf"
+              className="hidden"
+              onChange={(e) => handlePickedFile(e.target.files?.[0])}
+            />
+            <FileUp className="w-7 h-7 text-sky-400 mx-auto mb-2" />
+            {selectedFile ? (
+              <div>
+                <p className="text-sm font-semibold text-white">{selectedFile.name}</p>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  {(selectedFile.size / 1024 / 1024).toFixed(2)} MB • Tap to change
+                </p>
+              </div>
+            ) : (
+              <div>
+                <p className="text-sm font-medium text-slate-200">
+                  Drop a guideline PDF here or tap to browse
+                </p>
+                <p className="text-xs text-slate-400 mt-1">
+                  Tables preserved intact • Page-by-page quality report generated
+                </p>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="sm:col-span-1">
+              <label htmlFor="g-title" className="block text-xs font-medium text-slate-300 mb-1">
+                Guideline Title
+              </label>
+              <input
+                id="g-title"
+                type="text"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="e.g. Tokyo Guidelines 2018"
+                className="w-full h-11 px-3 rounded-xl bg-bg border border-borderSubtle text-sm text-slate-100 focus:outline-none focus:border-sky-400"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="g-specialty" className="block text-xs font-medium text-slate-300 mb-1">
+                Specialty
+              </label>
+              <input
+                id="g-specialty"
+                list="specialty-presets"
+                type="text"
+                value={specialty}
+                onChange={(e) => setSpecialty(e.target.value)}
+                className="w-full h-11 px-3 rounded-xl bg-bg border border-borderSubtle text-sm text-slate-100 focus:outline-none focus:border-sky-400"
+              />
+              <datalist id="specialty-presets">
+                {SPECIALTY_PRESETS.map((sp) => (
+                  <option key={sp} value={sp} />
+                ))}
+              </datalist>
+            </div>
+
+            <div>
+              <label htmlFor="g-year" className="block text-xs font-medium text-slate-300 mb-1">
+                Year
+              </label>
+              <input
+                id="g-year"
+                type="number"
+                min={1950}
+                max={2100}
+                value={year}
+                onChange={(e) => setYear(e.target.value)}
+                className="w-full h-11 px-3 rounded-xl bg-bg border border-borderSubtle text-sm text-slate-100 focus:outline-none focus:border-sky-400"
+              />
+            </div>
+          </div>
+
+          {uploadError && (
+            <div className="rounded-xl bg-rose-950/60 border border-rose-800 px-3 py-2 text-xs text-rose-200">
+              {uploadError}
+            </div>
+          )}
+          {uploadSuccess && (
+            <div className="rounded-xl bg-emerald-950/60 border border-emerald-700 px-3 py-2 text-xs text-emerald-200">
+              {uploadSuccess}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={uploading || !selectedFile}
+            className="w-full sm:w-auto h-12 px-6 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-sm flex items-center justify-center gap-2"
+          >
+            {uploading ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                Extracting &amp; Embedding...
+              </>
+            ) : (
+              "Ingest Guideline PDF"
+            )}
+          </button>
+        </form>
+      </section>
+
+      {/* Guideline List */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-bold text-white flex items-center gap-2">
+            <BookOpen className="w-4 h-4 text-sky-400" />
+            Guideline Library ({guidelines.length})
+          </h2>
+        </div>
+
+        {listError && (
+          <div className="rounded-xl bg-rose-950/60 border border-rose-800 px-3 py-2 text-xs text-rose-200">
+            {listError}
+          </div>
+        )}
+
+        {loadingList ? (
+          <div className="bg-surface border border-borderSubtle rounded-2xl p-6 flex items-center justify-center gap-2 text-sm text-slate-400">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            Loading guidelines...
+          </div>
+        ) : guidelines.length === 0 ? (
+          <div className="bg-surface border border-borderSubtle rounded-2xl p-6 text-center text-sm text-slate-400">
+            No guidelines uploaded yet. Add your first surgical guideline PDF above.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {guidelines.map((g) => (
+              <article
+                key={g.id}
+                className="bg-surface border border-borderSubtle rounded-2xl p-4 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="text-base font-bold text-white leading-snug">{g.title}</h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      {g.specialty} • {g.year} • {g.filename}
+                    </p>
+                  </div>
+
+                  {g.re_index_needed && (
+                    <span className="shrink-0 text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/40">
+                      Re-index needed
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="px-2.5 py-1 rounded-lg bg-bg border border-borderSubtle text-slate-200">
+                    {g.page_count} pages
+                  </span>
+                  <span className="px-2.5 py-1 rounded-lg bg-bg border border-borderSubtle text-slate-200">
+                    {g.chunk_count} chunks
+                  </span>
+                  <span
+                    className={`px-2.5 py-1 rounded-lg border ${
+                      g.flagged_page_count > 0
+                        ? "bg-amber-500/10 border-amber-500/40 text-amber-300"
+                        : "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                    }`}
+                  >
+                    {g.flagged_page_count} flagged {g.flagged_page_count === 1 ? "page" : "pages"}
+                  </span>
+                  <span className="px-2.5 py-1 rounded-lg bg-bg border border-borderSubtle text-slate-400 font-mono text-[11px]">
+                    {g.embedding_model}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setInspectGuideline(g)}
+                    className="h-11 px-4 rounded-xl bg-surfaceElevated hover:bg-slate-700/70 border border-borderSubtle text-sky-300 font-semibold text-sm flex items-center gap-2"
+                  >
+                    <Eye className="w-4 h-4" />
+                    Inspect Pages &amp; Notes
+                  </button>
+
+                  {confirmDeleteId === g.id ? (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="h-11 px-3 rounded-xl bg-bg border border-borderSubtle text-slate-300 text-xs font-medium"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingId === g.id}
+                        onClick={() => void handleDelete(g.id)}
+                        className="h-11 px-3.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
+                      >
+                        {deletingId === g.id ? "Deleting..." : "Confirm Delete"}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(g.id)}
+                      aria-label={`Delete ${g.title}`}
+                      className="h-11 px-3.5 rounded-xl bg-bg hover:bg-rose-950/50 border border-borderSubtle text-slate-400 hover:text-rose-300 flex items-center gap-1.5 text-sm"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      Delete
+                    </button>
+                  )}
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {inspectGuideline && (
+        <PageInspector
+          guideline={inspectGuideline}
+          onClose={() => setInspectGuideline(null)}
+          onNoteAdded={() => {
+            void loadGuidelines();
+          }}
+        />
+      )}
+    </div>
+  );
+}

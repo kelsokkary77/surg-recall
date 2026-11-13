@@ -1,0 +1,142 @@
+"""SQLite storage, FTS5 verification, and schema management."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS guidelines (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    specialty TEXT NOT NULL,
+    year INTEGER NOT NULL,
+    filename TEXT NOT NULL,
+    page_count INTEGER NOT NULL,
+    chunk_count INTEGER NOT NULL DEFAULT 0,
+    embedding_model TEXT NOT NULL,
+    report_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS guideline_pages (
+    guideline_id TEXT NOT NULL,
+    page_number INTEGER NOT NULL,
+    text_content TEXT NOT NULL,
+    PRIMARY KEY (guideline_id, page_number),
+    FOREIGN KEY (guideline_id) REFERENCES guidelines(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    id TEXT PRIMARY KEY,
+    guideline_id TEXT NOT NULL,
+    page_number INTEGER NOT NULL,
+    section_header TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL CHECK (kind IN ('text', 'table', 'manual_note', 'figure_summary')),
+    content TEXT NOT NULL,
+    embedding BLOB,
+    FOREIGN KEY (guideline_id) REFERENCES guidelines(id) ON DELETE CASCADE
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    chunk_id UNINDEXED,
+    content,
+    section_header
+);
+
+CREATE TABLE IF NOT EXISTS consult_history (
+    id TEXT PRIMARY KEY,
+    vignette TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    retrieved_chunk_ids_json TEXT NOT NULL,
+    verification_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recall_cards (
+    id TEXT PRIMARY KEY,
+    source_consult_id TEXT NULL,
+    specialty TEXT NOT NULL,
+    base_scenario TEXT NOT NULL,
+    prompt_question TEXT NOT NULL,
+    target_diagnosis TEXT NOT NULL,
+    management_threshold TEXT NOT NULL,
+    rationale_and_citation TEXT NOT NULL,
+    citations_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('draft', 'approved', 'archived')),
+    grounded INTEGER NOT NULL DEFAULT 0,
+    mutation_count INTEGER NOT NULL DEFAULT 0,
+    fsrs_state_json TEXT NOT NULL,
+    due_date TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT NULL,
+    FOREIGN KEY (source_consult_id) REFERENCES consult_history(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS review_logs (
+    id TEXT PRIMARY KEY,
+    card_id TEXT NOT NULL,
+    rating INTEGER NOT NULL CHECK (rating IN (1, 2, 3, 4)),
+    reviewed_at TEXT NOT NULL,
+    FOREIGN KEY (card_id) REFERENCES recall_cards(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_chunks_guideline_page ON chunks(guideline_id, page_number);
+CREATE INDEX IF NOT EXISTS idx_guidelines_specialty ON guidelines(specialty);
+CREATE INDEX IF NOT EXISTS idx_recall_cards_status_due ON recall_cards(status, due_date);
+"""
+
+
+def verify_fts5(conn: sqlite3.Connection | None = None) -> bool:
+    """Confirm SQLite was compiled with FTS5 enabled; raise RuntimeError otherwise."""
+    close_conn = False
+    if conn is None:
+        conn = sqlite3.connect(":memory:")
+        close_conn = True
+    try:
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.__fts5_probe USING fts5(probe)")
+        conn.execute("DROP TABLE IF EXISTS temp.__fts5_probe")
+        return True
+    except sqlite3.OperationalError as exc:
+        raise RuntimeError(
+            "SQLite FTS5 extension is required by SurgRecall, but this Python/SQLite "
+            f"build does not support FTS5 (sqlite_version={sqlite3.sqlite_version}). "
+            f"Original error: {exc}"
+        ) from exc
+    finally:
+        if close_conn:
+            conn.close()
+
+
+def get_connection(db_path: Path) -> sqlite3.Connection:
+    """Open a configured SQLite connection with foreign keys and WAL mode enabled."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    return conn
+
+
+@contextmanager
+def db_session(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Context manager yielding a SQLite connection that commits on success."""
+    conn = get_connection(db_path)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db(db_path: Path) -> None:
+    """Initialize SQLite database schema and verify FTS5 availability."""
+    with db_session(db_path) as conn:
+        verify_fts5(conn)
+        conn.executescript(SCHEMA_SQL)

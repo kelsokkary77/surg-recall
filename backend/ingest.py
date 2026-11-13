@@ -1,0 +1,808 @@
+"""PDF extraction, table preservation, heading detection, chunking, and embedding ingestion."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import statistics
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Protocol, Sequence
+
+import pymupdf
+import numpy as np
+
+from backend.config import Settings
+from backend.models import ChunkOut, GuidelineReport, PageReport
+
+
+class EmbeddingClient(Protocol):
+    """Protocol for embedding batches of strings into float vectors."""
+
+    def embed(self, texts: Sequence[str], model: str) -> list[list[float]]:
+        ...
+
+
+class OpenAIEmbeddingClient:
+    """OpenAI-compatible embedding client using the official openai SDK."""
+
+    def __init__(self, api_key: str, base_url: str | None = None) -> None:
+        if not api_key:
+            raise ValueError(
+                "LLM_API_KEY is not configured. Set LLM_API_KEY in .env before uploading guidelines or running vector search."
+            )
+        from openai import OpenAI
+
+        kwargs: dict[str, Any] = {"api_key": api_key}
+        if base_url:
+            kwargs["base_url"] = base_url
+        self._client = OpenAI(**kwargs)
+
+    def embed(self, texts: Sequence[str], model: str) -> list[list[float]]:
+        if not texts:
+            return []
+        response = self._client.embeddings.create(model=model, input=list(texts))
+        ordered = sorted(response.data, key=lambda item: item.index)
+        return [list(item.embedding) for item in ordered]
+
+
+@dataclass
+class TextSegment:
+    """A logical block/paragraph of extracted prose with provenance."""
+
+    page_number: int
+    section_header: str
+    text: str
+
+
+@dataclass
+class DraftChunk:
+    """Extracted chunk ready for embedding and SQLite insertion."""
+
+    id: str
+    page_number: int
+    section_header: str
+    kind: str  # 'text' | 'table' | 'manual_note' | 'figure_summary'
+    content: str
+
+
+def _normalize_whitespace(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _normalize_header_footer_key(text: str) -> str:
+    collapsed = _normalize_whitespace(text).lower()
+    return re.sub(r"\d+", "#", collapsed)
+
+
+def _rect_intersection_area(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    x0 = max(a[0], b[0])
+    y0 = max(a[1], b[1])
+    x1 = min(a[2], b[2])
+    y1 = min(a[3], b[3])
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    return (x1 - x0) * (y1 - y0)
+
+
+def _rect_area(r: tuple[float, float, float, float]) -> float:
+    return max(0.0, r[2] - r[0]) * max(0.0, r[3] - r[1])
+
+
+def _bbox_overlaps_any(
+    bbox: tuple[float, float, float, float],
+    targets: Sequence[tuple[float, float, float, float]],
+    overlap_threshold: float = 0.35,
+) -> bool:
+    area = _rect_area(bbox)
+    cx = (bbox[0] + bbox[2]) / 2.0
+    cy = (bbox[1] + bbox[3]) / 2.0
+    for target in targets:
+        if (target[0] - 2.0) <= cx <= (target[2] + 2.0) and (target[1] - 2.0) <= cy <= (target[3] + 2.0):
+            return True
+        if area > 0 and (_rect_intersection_area(bbox, target) / area) > overlap_threshold:
+            return True
+    return False
+
+
+def compute_image_coverage(
+    image_bboxes: Sequence[tuple[float, float, float, float]],
+    page_rect: tuple[float, float, float, float],
+) -> float:
+    """Compute exact union fraction of the page covered by image bounding boxes."""
+    px0, py0, px1, py1 = page_rect
+    page_area = max(0.0, px1 - px0) * max(0.0, py1 - py0)
+    if page_area <= 0.0 or not image_bboxes:
+        return 0.0
+
+    clipped: list[tuple[float, float, float, float]] = []
+    xs: set[float] = set()
+    for bx0, by0, bx1, by1 in image_bboxes:
+        cx0 = max(px0, min(px1, bx0))
+        cy0 = max(py0, min(py1, by0))
+        cx1 = max(px0, min(px1, bx1))
+        cy1 = max(py0, min(py1, by1))
+        if cx1 > cx0 and cy1 > cy0:
+            clipped.append((cx0, cy0, cx1, cy1))
+            xs.add(cx0)
+            xs.add(cx1)
+
+    if not clipped:
+        return 0.0
+
+    sorted_xs = sorted(xs)
+    union_area = 0.0
+    for i in range(len(sorted_xs) - 1):
+        x_left, x_right = sorted_xs[i], sorted_xs[i + 1]
+        if x_right <= x_left:
+            continue
+        intervals = sorted((r[1], r[3]) for r in clipped if r[0] <= x_left and r[2] >= x_right)
+        if not intervals:
+            continue
+        merged_y = 0.0
+        cur_start, cur_end = intervals[0]
+        for y_start, y_end in intervals[1:]:
+            if y_start <= cur_end:
+                cur_end = max(cur_end, y_end)
+            else:
+                merged_y += cur_end - cur_start
+                cur_start, cur_end = y_start, y_end
+        merged_y += cur_end - cur_start
+        union_area += (x_right - x_left) * merged_y
+
+    return min(1.0, max(0.0, union_area / page_area))
+
+
+def is_heading_line(
+    text: str,
+    font_size: float,
+    is_bold: bool,
+    body_median_size: float,
+) -> bool:
+    """Determine if a line is a section heading via size, bold flag, or ALL-CAPS."""
+    clean = _normalize_whitespace(text)
+    if not clean:
+        return False
+    alpha_chars = [c for c in clean if c.isalpha()]
+    if len(alpha_chars) < 2:
+        return False
+    words = clean.split()
+    if len(clean) > 140 or len(words) > 16:
+        return False
+
+    # Criterion 1: Font size clearly above body median
+    if body_median_size > 0 and font_size >= body_median_size * 1.15:
+        if clean.endswith(".") and len(words) > 8:
+            return False
+        return True
+
+    # Criterion 2: Bold standalone short line not ending like a prose sentence
+    if is_bold and len(clean) <= 120 and len(words) <= 12 and not clean.endswith("."):
+        return True
+
+    # Criterion 3: Short ALL-CAPS line
+    if len(alpha_chars) >= 3 and clean.isupper() and len(clean) <= 100 and len(words) <= 12:
+        return True
+
+    return False
+
+
+def detect_possible_two_column(
+    block_bboxes: Sequence[tuple[float, float, float, float]],
+    page_width: float,
+    page_height: float,
+) -> bool:
+    """Heuristic check for two-column page layouts based on left/right block overlap."""
+    if page_width <= 0 or page_height <= 0 or len(block_bboxes) < 4:
+        return False
+
+    left_blocks = [b for b in block_bboxes if b[2] <= page_width * 0.52 and b[0] < page_width * 0.42]
+    right_blocks = [b for b in block_bboxes if b[0] >= page_width * 0.48 and b[2] > page_width * 0.58]
+
+    if len(left_blocks) < 2 or len(right_blocks) < 2:
+        return False
+
+    left_y0 = min(b[1] for b in left_blocks)
+    left_y1 = max(b[3] for b in left_blocks)
+    right_y0 = min(b[1] for b in right_blocks)
+    right_y1 = max(b[3] for b in right_blocks)
+
+    overlap_y = max(0.0, min(left_y1, right_y1) - max(left_y0, right_y0))
+    return overlap_y > (0.12 * page_height)
+
+
+def detect_running_headers_footers(
+    pages_blocks: Sequence[list[tuple[float, float, float, float, str, int, int]]],
+    page_heights: Sequence[float],
+) -> tuple[set[str], set[str]]:
+    """Identify normalized header/footer text keys recurring on >50% of pages."""
+    page_count = len(pages_blocks)
+    if page_count <= 1:
+        return set(), set()
+
+    header_counts: dict[str, int] = {}
+    footer_counts: dict[str, int] = {}
+
+    for blocks, height in zip(pages_blocks, page_heights):
+        if height <= 0:
+            continue
+        seen_header_on_page: set[str] = set()
+        seen_footer_on_page: set[str] = set()
+        for x0, y0, x1, y1, text, _bno, btype in blocks:
+            if btype != 0:
+                continue
+            key = _normalize_header_footer_key(text)
+            if not key:
+                continue
+            y_mid = (y0 + y1) / 2.0
+            if y_mid <= 0.08 * height or (y0 < 0.08 * height and y1 <= 0.12 * height):
+                seen_header_on_page.add(key)
+            elif y_mid >= 0.92 * height or (y1 > 0.92 * height and y0 >= 0.88 * height):
+                seen_footer_on_page.add(key)
+
+        for key in seen_header_on_page:
+            header_counts[key] = header_counts.get(key, 0) + 1
+        for key in seen_footer_on_page:
+            footer_counts[key] = footer_counts.get(key, 0) + 1
+
+    threshold = page_count / 2.0
+    drop_headers = {k for k, count in header_counts.items() if count > threshold}
+    drop_footers = {k for k, count in footer_counts.items() if count > threshold}
+    return drop_headers, drop_footers
+
+
+def _chunk_single_section(
+    segments: Sequence[TextSegment],
+    target_words: int = 400,
+    min_words: int = 350,
+    max_words: int = 450,
+    overlap_words: int = 68,
+) -> list[DraftChunk]:
+    """Chunk contiguous segments sharing one section_header into 350-450 word chunks."""
+    if not segments:
+        return []
+
+    # Build a flat list of (word, page_number, section_header, is_para_start)
+    word_entries: list[tuple[str, int, str, bool]] = []
+    for seg in segments:
+        paragraphs = [p.strip() for p in re.split(r"\n{2,}", seg.text) if p.strip()]
+        if not paragraphs:
+            paragraphs = [seg.text.strip()] if seg.text.strip() else []
+        for para in paragraphs:
+            words = para.split()
+            for idx, w in enumerate(words):
+                word_entries.append((w, seg.page_number, seg.section_header, idx == 0))
+
+    total = len(word_entries)
+    if total == 0:
+        return []
+
+    chunks: list[DraftChunk] = []
+    start = 0
+    while start < total:
+        if total - start <= max_words:
+            end = total
+        else:
+            ideal_end = min(total, start + target_words)
+            lo = min(total, start + min_words)
+            hi = min(total, start + max_words)
+
+            # Prefer breaking at a paragraph start or sentence boundary within [lo, hi]
+            best_end = ideal_end
+            best_dist = 1000
+            for candidate in range(lo, hi + 1):
+                if candidate == total:
+                    best_end = candidate
+                    break
+                prev_word = word_entries[candidate - 1][0]
+                is_next_para = word_entries[candidate][3]
+                if is_next_para or prev_word.endswith((".", "?", "!")):
+                    dist = abs(candidate - ideal_end)
+                    if is_next_para:
+                        dist -= 10  # Slight preference for paragraph boundaries
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_end = candidate
+            end = best_end
+
+        slice_entries = word_entries[start:end]
+        # Reconstruct text preserving paragraph breaks
+        parts: list[str] = []
+        current_para: list[str] = []
+        for i, (word, _pg, _sec, is_para_start) in enumerate(slice_entries):
+            if i > 0 and is_para_start and current_para:
+                parts.append(" ".join(current_para))
+                current_para = [word]
+            else:
+                current_para.append(word)
+        if current_para:
+            parts.append(" ".join(current_para))
+
+        content = "\n\n".join(parts).strip()
+        if content:
+            chunks.append(
+                DraftChunk(
+                    id=str(uuid.uuid4()),
+                    page_number=slice_entries[0][1],
+                    section_header=slice_entries[0][2],
+                    kind="text",
+                    content=content,
+                )
+            )
+
+        if end >= total:
+            break
+        next_start = max(start + 1, end - overlap_words)
+        start = next_start
+
+    return chunks
+
+
+def chunk_text_segments(
+    segments: Sequence[TextSegment],
+    target_words: int = 400,
+    min_words: int = 350,
+    max_words: int = 450,
+    overlap_words: int = 68,
+) -> list[DraftChunk]:
+    """Chunk prose segments into ~350-450 word chunks with 60-75 word overlap per section."""
+    if not segments:
+        return []
+
+    chunks: list[DraftChunk] = []
+    run: list[TextSegment] = [segments[0]]
+    for seg in segments[1:]:
+        if seg.section_header == run[-1].section_header:
+            run.append(seg)
+        else:
+            chunks.extend(
+                _chunk_single_section(
+                    run,
+                    target_words=target_words,
+                    min_words=min_words,
+                    max_words=max_words,
+                    overlap_words=overlap_words,
+                )
+            )
+            run = [seg]
+    chunks.extend(
+        _chunk_single_section(
+            run,
+            target_words=target_words,
+            min_words=min_words,
+            max_words=max_words,
+            overlap_words=overlap_words,
+        )
+    )
+    return chunks
+
+
+def _extract_dict_lines_by_block(page: pymupdf.Page) -> dict[int, list[tuple[str, float, bool]]]:
+    """Extract per-block lines with dominant font size and bold status from PyMuPDF dict."""
+    result: dict[int, list[tuple[str, float, bool]]] = {}
+    page_dict = page.get_text("dict", sort=True)
+    for blk in page_dict.get("blocks", []):
+        if blk.get("type", 0) != 0:
+            continue
+        bno = blk.get("number", -1)
+        lines_out: list[tuple[str, float, bool]] = []
+        for line in blk.get("lines", []):
+            spans = line.get("spans", [])
+            line_text_parts: list[str] = []
+            weighted_sizes: list[tuple[float, int]] = []
+            bold_chars = 0
+            total_chars = 0
+            for span in spans:
+                stext = span.get("text", "")
+                if not stext:
+                    continue
+                line_text_parts.append(stext)
+                n_chars = len(stext.strip())
+                if n_chars > 0:
+                    size = float(span.get("size", 11.0))
+                    weighted_sizes.append((size, n_chars))
+                    flags = int(span.get("flags", 0))
+                    font_name = str(span.get("font", "")).lower()
+                    is_span_bold = bool(flags & 16) or ("bold" in font_name)
+                    if is_span_bold:
+                        bold_chars += n_chars
+                    total_chars += n_chars
+            line_text = "".join(line_text_parts).strip()
+            if not line_text or total_chars == 0:
+                continue
+            dominant_size = max(weighted_sizes, key=lambda x: x[1])[0] if weighted_sizes else 11.0
+            is_bold = (bold_chars / total_chars) >= 0.6
+            lines_out.append((line_text, dominant_size, is_bold))
+        result[bno] = lines_out
+    return result
+
+
+def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], list[DraftChunk], GuidelineReport]:
+    """Extract text, tables, headings, and per-page quality report from a PDF."""
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        if doc.page_count == 0:
+            raise ValueError("Uploaded PDF has 0 pages.")
+
+        page_count = doc.page_count
+        raw_pages_blocks: list[list[tuple[float, float, float, float, str, int, int]]] = []
+        page_heights: list[float] = []
+        page_widths: list[float] = []
+        page_rects: list[tuple[float, float, float, float]] = []
+        page_tables: list[list[tuple[tuple[float, float, float, float], str]]] = []
+        page_dict_lines: list[dict[int, list[tuple[str, float, bool]]]] = []
+        page_image_bboxes: list[list[tuple[float, float, float, float]]] = []
+        all_span_sizes: list[float] = []
+
+        for page in doc:
+            rect = (float(page.rect.x0), float(page.rect.y0), float(page.rect.x1), float(page.rect.y1))
+            page_rects.append(rect)
+            page_widths.append(float(page.rect.width))
+            page_heights.append(float(page.rect.height))
+
+            # 1. Detect tables first so their bounding boxes can be excluded from prose blocks
+            found_tables: list[tuple[tuple[float, float, float, float], str]] = []
+            try:
+                finder = page.find_tables()
+                for tab in finder.tables:
+                    md = (tab.to_markdown() or "").strip()
+                    if md:
+                        tb = tuple(float(v) for v in tab.bbox)
+                        found_tables.append((tb, md))
+            except Exception:
+                found_tables = []
+            page_tables.append(found_tables)
+
+            # 2. Extract baseline reading-order blocks and font metadata
+            blocks = [tuple(b) for b in page.get_text("blocks", sort=True)]
+            raw_pages_blocks.append(blocks)
+            dict_lines = _extract_dict_lines_by_block(page)
+            page_dict_lines.append(dict_lines)
+
+            table_bboxes = [tb for tb, _ in found_tables]
+            for x0, y0, x1, y1, _txt, bno, btype in blocks:
+                if btype != 0:
+                    continue
+                if _bbox_overlaps_any((x0, y0, x1, y1), table_bboxes):
+                    continue
+                for line_text, fsize, _bold in dict_lines.get(bno, []):
+                    if len(line_text) > 10:
+                        # Weight font size sample roughly by word count so dense body prose sets median
+                        weight = max(1, min(20, len(line_text.split())))
+                        all_span_sizes.extend([fsize] * weight)
+
+            # 3. Collect image bounding boxes on page
+            img_boxes: list[tuple[float, float, float, float]] = []
+            for info in page.get_image_info(xrefs=False):
+                bbox = info.get("bbox")
+                if bbox and len(bbox) == 4:
+                    img_boxes.append((float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])))
+            page_image_bboxes.append(img_boxes)
+
+        body_median_size = statistics.median(all_span_sizes) if all_span_sizes else 11.0
+        drop_headers, drop_footers = detect_running_headers_footers(raw_pages_blocks, page_heights)
+
+        current_section_header = ""
+        text_segments: list[TextSegment] = []
+        table_chunks: list[DraftChunk] = []
+        pages_text: list[tuple[int, str]] = []
+        page_reports: list[PageReport] = []
+
+        for page_idx in range(page_count):
+            page_num = page_idx + 1
+            height = page_heights[page_idx]
+            width = page_widths[page_idx]
+            blocks = raw_pages_blocks[page_idx]
+            dict_lines = page_dict_lines[page_idx]
+            found_tables = page_tables[page_idx]
+            table_bboxes = [tb for tb, _ in found_tables]
+
+            kept_block_bboxes: list[tuple[float, float, float, float]] = []
+            page_extracted_parts: list[str] = []
+
+            for x0, y0, x1, y1, raw_text, bno, btype in blocks:
+                if btype != 0:
+                    continue
+                bbox = (float(x0), float(y0), float(x1), float(y1))
+                if _bbox_overlaps_any(bbox, table_bboxes):
+                    continue
+
+                # Check running header/footer exclusion
+                key = _normalize_header_footer_key(raw_text)
+                y_mid = (y0 + y1) / 2.0
+                if height > 0:
+                    in_top = y_mid <= 0.08 * height or (y0 < 0.08 * height and y1 <= 0.12 * height)
+                    in_bot = y_mid >= 0.92 * height or (y1 > 0.92 * height and y0 >= 0.88 * height)
+                    if (in_top and key in drop_headers) or (in_bot and key in drop_footers):
+                        continue
+
+                kept_block_bboxes.append(bbox)
+                lines = dict_lines.get(bno, [])
+                if not lines:
+                    clean_block = _normalize_whitespace(raw_text)
+                    if clean_block:
+                        page_extracted_parts.append(clean_block)
+                        text_segments.append(
+                            TextSegment(
+                                page_number=page_num,
+                                section_header=current_section_header,
+                                text=clean_block,
+                            )
+                        )
+                    continue
+
+                para_lines: list[str] = []
+                for line_text, fsize, is_bold in lines:
+                    if is_heading_line(line_text, fsize, is_bold, body_median_size):
+                        if para_lines:
+                            para_text = " ".join(para_lines)
+                            page_extracted_parts.append(para_text)
+                            text_segments.append(
+                                TextSegment(
+                                    page_number=page_num,
+                                    section_header=current_section_header,
+                                    text=para_text,
+                                )
+                            )
+                            para_lines = []
+                        current_section_header = _normalize_whitespace(line_text)
+                        page_extracted_parts.append(current_section_header)
+                        text_segments.append(
+                            TextSegment(
+                                page_number=page_num,
+                                section_header=current_section_header,
+                                text=current_section_header,
+                            )
+                        )
+                    else:
+                        para_lines.append(line_text)
+
+                if para_lines:
+                    para_text = " ".join(para_lines)
+                    page_extracted_parts.append(para_text)
+                    text_segments.append(
+                        TextSegment(
+                            page_number=page_num,
+                            section_header=current_section_header,
+                            text=para_text,
+                        )
+                    )
+
+            # Store tables on this page as unsplit standalone chunks
+            for _tb, md_table in found_tables:
+                table_chunks.append(
+                    DraftChunk(
+                        id=str(uuid.uuid4()),
+                        page_number=page_num,
+                        section_header=current_section_header,
+                        kind="table",
+                        content=md_table,
+                    )
+                )
+                page_extracted_parts.append(md_table)
+
+            page_full_text = "\n\n".join(page_extracted_parts).strip()
+            pages_text.append((page_num, page_full_text))
+
+            char_count = len(page_full_text)
+            img_boxes = page_image_bboxes[page_idx]
+            image_count = len(img_boxes)
+            image_coverage = round(compute_image_coverage(img_boxes, page_rects[page_idx]), 4)
+            table_count = len(found_tables)
+
+            flags: list[str] = []
+            if char_count < 200 and image_count > 0:
+                flags.append("LOW_TEXT")
+            if image_coverage > 0.30:
+                flags.append("HAS_FIGURE")
+            if detect_possible_two_column(kept_block_bboxes, width, height):
+                flags.append("POSSIBLE_TWO_COLUMN")
+
+            page_reports.append(
+                PageReport(
+                    page_number=page_num,
+                    char_count=char_count,
+                    image_count=image_count,
+                    image_coverage=image_coverage,
+                    table_count=table_count,
+                    flags=flags,
+                )
+            )
+
+        prose_chunks = chunk_text_segments(text_segments)
+        all_chunks = sorted(
+            prose_chunks + table_chunks,
+            key=lambda c: (c.page_number, 0 if c.kind == "text" else 1),
+        )
+
+        report = GuidelineReport(
+            pages=page_reports,
+            flagged_page_count=sum(1 for p in page_reports if p.flags),
+            total_tables=sum(p.table_count for p in page_reports),
+            total_images=sum(p.image_count for p in page_reports),
+        )
+        return page_count, pages_text, all_chunks, report
+    finally:
+        doc.close()
+
+
+def embed_in_batches(
+    texts: Sequence[str],
+    embedding_client: EmbeddingClient,
+    model: str,
+    batch_size: int = 64,
+) -> list[bytes]:
+    """Embed texts in batches of 64 and serialize as float32 bytes."""
+    if not texts:
+        return []
+    blobs: list[bytes] = []
+    for start in range(0, len(texts), batch_size):
+        batch = texts[start : start + batch_size]
+        vectors = embedding_client.embed(batch, model=model)
+        if len(vectors) != len(batch):
+            raise RuntimeError(
+                f"Embedding provider returned {len(vectors)} vectors for batch of {len(batch)}."
+            )
+        for vec in vectors:
+            arr = np.asarray(vec, dtype=np.float32)
+            blobs.append(arr.tobytes())
+    return blobs
+
+
+def ingest_guideline(
+    conn: sqlite3.Connection,
+    settings: Settings,
+    pdf_bytes: bytes,
+    filename: str,
+    title: str,
+    specialty: str,
+    year: int,
+    embedding_client: EmbeddingClient,
+) -> tuple[str, int, int, GuidelineReport]:
+    """Extract, chunk, embed, and store a guideline PDF in SQLite and disk."""
+    guideline_id = str(uuid.uuid4())
+    page_count, pages_text, draft_chunks, report = extract_pdf_document(pdf_bytes)
+
+    embedding_blobs = embed_in_batches(
+        [c.content for c in draft_chunks],
+        embedding_client=embedding_client,
+        model=settings.embedding_model,
+        batch_size=64,
+    )
+
+    settings.pdfs_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = settings.pdfs_dir / f"{guideline_id}.pdf"
+    pdf_path.write_bytes(pdf_bytes)
+
+    created_at = datetime.now(timezone.utc).isoformat()
+    try:
+        conn.execute(
+            """
+            INSERT INTO guidelines (
+                id, title, specialty, year, filename, page_count, chunk_count,
+                embedding_model, report_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                guideline_id,
+                title.strip(),
+                specialty.strip(),
+                year,
+                filename,
+                page_count,
+                len(draft_chunks),
+                settings.embedding_model,
+                report.model_dump_json(),
+                created_at,
+            ),
+        )
+
+        conn.executemany(
+            "INSERT INTO guideline_pages (guideline_id, page_number, text_content) VALUES (?, ?, ?)",
+            [(guideline_id, pg, txt) for pg, txt in pages_text],
+        )
+
+        chunk_rows = []
+        fts_rows = []
+        for chunk, emb_blob in zip(draft_chunks, embedding_blobs):
+            chunk_rows.append(
+                (
+                    chunk.id,
+                    guideline_id,
+                    chunk.page_number,
+                    chunk.section_header,
+                    chunk.kind,
+                    chunk.content,
+                    emb_blob,
+                )
+            )
+            fts_rows.append((chunk.id, chunk.content, chunk.section_header))
+
+        conn.executemany(
+            """
+            INSERT INTO chunks (
+                id, guideline_id, page_number, section_header, kind, content, embedding
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            chunk_rows,
+        )
+        conn.executemany(
+            "INSERT INTO chunks_fts (chunk_id, content, section_header) VALUES (?, ?, ?)",
+            fts_rows,
+        )
+    except Exception:
+        if pdf_path.exists():
+            pdf_path.unlink()
+        raise
+
+    return guideline_id, page_count, len(draft_chunks), report
+
+
+def add_manual_note(
+    conn: sqlite3.Connection,
+    guideline_id: str,
+    page_number: int,
+    text: str,
+    embedding_model: str,
+    embedding_client: EmbeddingClient,
+) -> ChunkOut:
+    """Create, embed, and index a manual_note chunk for a guideline page."""
+    clean_text = text.strip()
+    if not clean_text:
+        raise ValueError("Note text cannot be empty.")
+
+    row = conn.execute(
+        "SELECT id, page_count FROM guidelines WHERE id = ?",
+        (guideline_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"Guideline {guideline_id} not found.")
+    if page_number < 1 or page_number > int(row["page_count"]):
+        raise ValueError(f"Page number {page_number} out of range (1..{row['page_count']}).")
+
+    # Inherit latest section_header from chunks on or before this page if available
+    sec_row = conn.execute(
+        """
+        SELECT section_header FROM chunks
+        WHERE guideline_id = ? AND page_number <= ? AND section_header != ''
+        ORDER BY page_number DESC, rowid DESC LIMIT 1
+        """,
+        (guideline_id, page_number),
+    ).fetchone()
+    section_header = str(sec_row["section_header"]) if sec_row else "Manual Note"
+
+    emb_blob = embed_in_batches(
+        [clean_text],
+        embedding_client=embedding_client,
+        model=embedding_model,
+        batch_size=64,
+    )[0]
+
+    chunk_id = str(uuid.uuid4())
+    conn.execute(
+        """
+        INSERT INTO chunks (
+            id, guideline_id, page_number, section_header, kind, content, embedding
+        ) VALUES (?, ?, ?, ?, 'manual_note', ?, ?)
+        """,
+        (chunk_id, guideline_id, page_number, section_header, clean_text, emb_blob),
+    )
+    conn.execute(
+        "INSERT INTO chunks_fts (chunk_id, content, section_header) VALUES (?, ?, ?)",
+        (chunk_id, clean_text, section_header),
+    )
+    conn.execute(
+        "UPDATE guidelines SET chunk_count = chunk_count + 1 WHERE id = ?",
+        (guideline_id,),
+    )
+
+    return ChunkOut(
+        id=chunk_id,
+        guideline_id=guideline_id,
+        page_number=page_number,
+        section_header=section_header,
+        kind="manual_note",
+        content=clean_text,
+    )

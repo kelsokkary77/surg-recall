@@ -1,0 +1,410 @@
+"""FastAPI application serving SurgRecall API endpoints and built PWA frontend."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import sqlite3
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Optional
+
+import pymupdf
+from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.responses import FileResponse
+
+from backend.config import Settings, get_settings
+from backend.db import db_session, init_db, verify_fts5
+from backend.ingest import EmbeddingClient, OpenAIEmbeddingClient, add_manual_note, ingest_guideline
+from backend.models import (
+    ChunkOut,
+    GuidelineListResponse,
+    GuidelineReport,
+    GuidelineSummary,
+    HealthResponse,
+    ManualNoteRequest,
+    ManualNoteResponse,
+    PageInspectResponse,
+    PageReport,
+    SearchResponse,
+)
+from backend.rag import VectorIndexCache, hybrid_search
+
+
+def get_app_settings(request: Request) -> Settings:
+    """Return active Settings from app.state or refresh from environment."""
+    settings: Optional[Settings] = getattr(request.app.state, "settings", None)
+    return settings if settings is not None else get_settings()
+
+
+def get_vector_cache(request: Request) -> VectorIndexCache:
+    """Return shared VectorIndexCache stored on app.state."""
+    return request.app.state.vector_cache
+
+
+def get_embedding_client(settings: Settings = Depends(get_app_settings)) -> EmbeddingClient:
+    """Default dependency producing an OpenAI-compatible embedding client."""
+    try:
+        return OpenAIEmbeddingClient(
+            api_key=settings.llm_api_key,
+            base_url=settings.llm_base_url or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+
+def get_optional_embedding_client(settings: Settings = Depends(get_app_settings)) -> Optional[EmbeddingClient]:
+    """Return an embedding client if LLM_API_KEY is configured, else None."""
+    if not settings.llm_api_key:
+        return None
+    return OpenAIEmbeddingClient(
+        api_key=settings.llm_api_key,
+        base_url=settings.llm_base_url or None,
+    )
+
+
+def require_app_token(
+    x_app_token: Optional[str] = Header(default=None, alias="X-App-Token"),
+    settings: Settings = Depends(get_app_settings),
+) -> None:
+    """Enforce X-App-Token on every /api route using constant-time comparison."""
+    expected = settings.app_token
+    if not expected or not x_app_token or not hmac.compare_digest(x_app_token, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing X-App-Token header.",
+        )
+
+
+def _row_to_guideline_summary(row: sqlite3.Row, active_embedding_model: str) -> GuidelineSummary:
+    report = GuidelineReport.model_validate(json.loads(row["report_json"]))
+    stored_model = str(row["embedding_model"])
+    return GuidelineSummary(
+        id=row["id"],
+        title=row["title"],
+        specialty=row["specialty"],
+        year=int(row["year"]),
+        filename=row["filename"],
+        page_count=int(row["page_count"]),
+        chunk_count=int(row["chunk_count"]),
+        embedding_model=stored_model,
+        re_index_needed=(stored_model != active_embedding_model),
+        flagged_page_count=report.flagged_page_count,
+        report=report,
+        created_at=row["created_at"],
+    )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = getattr(app.state, "settings", None) or get_settings()
+    app.state.settings = settings
+    app.state.vector_cache = VectorIndexCache()
+    init_db(settings.db_path)
+    yield
+
+
+def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
+    """Construct the SurgRecall FastAPI application."""
+    app = FastAPI(title="SurgRecall", version="0.1.0", lifespan=lifespan)
+    if settings_override is not None:
+        app.state.settings = settings_override
+
+    api = APIRouter(prefix="/api", dependencies=[Depends(require_app_token)])
+
+    @api.get("/health", response_model=HealthResponse)
+    def health(settings: Settings = Depends(get_app_settings)) -> HealthResponse:
+        with db_session(settings.db_path) as conn:
+            fts_ok = verify_fts5(conn)
+            guideline_count = int(conn.execute("SELECT COUNT(*) FROM guidelines").fetchone()[0])
+            chunk_count = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+            reindex_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM guidelines WHERE embedding_model != ?",
+                    (settings.embedding_model,),
+                ).fetchone()[0]
+            )
+        return HealthResponse(
+            status="ok",
+            fts5=fts_ok,
+            sqlite_version=sqlite3.sqlite_version,
+            embedding_model=settings.embedding_model,
+            guideline_count=guideline_count,
+            chunk_count=chunk_count,
+            re_index_needed_count=reindex_count,
+        )
+
+    @api.get("/guidelines", response_model=GuidelineListResponse)
+    def list_guidelines(settings: Settings = Depends(get_app_settings)) -> GuidelineListResponse:
+        with db_session(settings.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM guidelines ORDER BY created_at DESC"
+            ).fetchall()
+        items = [_row_to_guideline_summary(r, settings.embedding_model) for r in rows]
+        return GuidelineListResponse(embedding_model=settings.embedding_model, guidelines=items)
+
+    @api.post("/guidelines/upload", response_model=GuidelineSummary, status_code=status.HTTP_201_CREATED)
+    async def upload_guideline(
+        file: UploadFile = File(...),
+        title: str = Form(...),
+        specialty: str = Form(...),
+        year: int = Form(...),
+        settings: Settings = Depends(get_app_settings),
+        vector_cache: VectorIndexCache = Depends(get_vector_cache),
+        embedding_client: EmbeddingClient = Depends(get_embedding_client),
+    ) -> GuidelineSummary:
+        if not title.strip():
+            raise HTTPException(status_code=400, detail="Title is required.")
+        if not specialty.strip():
+            raise HTTPException(status_code=400, detail="Specialty is required.")
+        if year < 1950 or year > 2100:
+            raise HTTPException(status_code=400, detail="Year must be between 1950 and 2100.")
+
+        filename = file.filename or "guideline.pdf"
+        if not filename.lower().endswith(".pdf") and file.content_type not in (
+            "application/pdf",
+            "application/octet-stream",
+            None,
+        ):
+            raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+
+        pdf_bytes = await file.read()
+        if not pdf_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        try:
+            with db_session(settings.db_path) as conn:
+                guideline_id, _pages, _chunks, _report = ingest_guideline(
+                    conn=conn,
+                    settings=settings,
+                    pdf_bytes=pdf_bytes,
+                    filename=filename,
+                    title=title,
+                    specialty=specialty,
+                    year=year,
+                    embedding_client=embedding_client,
+                )
+                row = conn.execute("SELECT * FROM guidelines WHERE id = ?", (guideline_id,)).fetchone()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except pymupdf.FileDataError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid PDF file: {exc}") from exc
+
+        vector_cache.invalidate()
+        assert row is not None
+        return _row_to_guideline_summary(row, settings.embedding_model)
+
+    @api.delete("/guidelines/{guideline_id}")
+    def delete_guideline(
+        guideline_id: str,
+        settings: Settings = Depends(get_app_settings),
+        vector_cache: VectorIndexCache = Depends(get_vector_cache),
+    ) -> dict[str, Any]:
+        with db_session(settings.db_path) as conn:
+            existing = conn.execute(
+                "SELECT id FROM guidelines WHERE id = ?",
+                (guideline_id,),
+            ).fetchone()
+            if existing is None:
+                raise HTTPException(status_code=404, detail="Guideline not found.")
+
+            chunk_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM chunks WHERE guideline_id = ?",
+                    (guideline_id,),
+                ).fetchall()
+            ]
+            if chunk_ids:
+                placeholders = ",".join("?" for _ in chunk_ids)
+                conn.execute(f"DELETE FROM chunks_fts WHERE chunk_id IN ({placeholders})", chunk_ids)
+
+            conn.execute("DELETE FROM guidelines WHERE id = ?", (guideline_id,))
+
+        pdf_path = settings.pdfs_dir / f"{guideline_id}.pdf"
+        if pdf_path.exists():
+            pdf_path.unlink()
+
+        vector_cache.invalidate()
+        return {"deleted": True, "id": guideline_id}
+
+    @api.get("/guidelines/{guideline_id}/pages/{page_number}", response_model=PageInspectResponse)
+    def inspect_page(
+        guideline_id: str,
+        page_number: int,
+        settings: Settings = Depends(get_app_settings),
+    ) -> PageInspectResponse:
+        with db_session(settings.db_path) as conn:
+            g_row = conn.execute("SELECT * FROM guidelines WHERE id = ?", (guideline_id,)).fetchone()
+            if g_row is None:
+                raise HTTPException(status_code=404, detail="Guideline not found.")
+
+            page_count = int(g_row["page_count"])
+            if page_number < 1 or page_number > page_count:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Page {page_number} out of range (1..{page_count}).",
+                )
+
+            p_row = conn.execute(
+                "SELECT text_content FROM guideline_pages WHERE guideline_id = ? AND page_number = ?",
+                (guideline_id, page_number),
+            ).fetchone()
+            chunk_rows = conn.execute(
+                """
+                SELECT id, guideline_id, page_number, section_header, kind, content
+                FROM chunks
+                WHERE guideline_id = ? AND page_number = ?
+                ORDER BY rowid ASC
+                """,
+                (guideline_id, page_number),
+            ).fetchall()
+
+        report = GuidelineReport.model_validate(json.loads(g_row["report_json"]))
+        page_report: Optional[PageReport] = next(
+            (p for p in report.pages if p.page_number == page_number),
+            None,
+        )
+        chunks = [
+            ChunkOut(
+                id=r["id"],
+                guideline_id=r["guideline_id"],
+                page_number=int(r["page_number"]),
+                section_header=r["section_header"],
+                kind=r["kind"],
+                content=r["content"],
+            )
+            for r in chunk_rows
+        ]
+        return PageInspectResponse(
+            guideline_id=guideline_id,
+            guideline_title=g_row["title"],
+            page_number=page_number,
+            page_count=page_count,
+            text=p_row["text_content"] if p_row else "",
+            report=page_report,
+            chunks=chunks,
+        )
+
+    @api.get("/guidelines/{guideline_id}/pages/{page_number}/image")
+    def get_page_image(
+        guideline_id: str,
+        page_number: int,
+        settings: Settings = Depends(get_app_settings),
+    ) -> Response:
+        with db_session(settings.db_path) as conn:
+            g_row = conn.execute(
+                "SELECT page_count FROM guidelines WHERE id = ?",
+                (guideline_id,),
+            ).fetchone()
+            if g_row is None:
+                raise HTTPException(status_code=404, detail="Guideline not found.")
+            page_count = int(g_row["page_count"])
+            if page_number < 1 or page_number > page_count:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Page {page_number} out of range (1..{page_count}).",
+                )
+
+        pdf_path = settings.pdfs_dir / f"{guideline_id}.pdf"
+        if not pdf_path.exists():
+            raise HTTPException(status_code=404, detail="Stored PDF file missing.")
+
+        doc = pymupdf.open(str(pdf_path))
+        try:
+            page = doc.load_page(page_number - 1)
+            pix = page.get_pixmap(dpi=110)
+            png_bytes = pix.tobytes("png")
+        finally:
+            doc.close()
+
+        return Response(content=png_bytes, media_type="image/png")
+
+    @api.post("/guidelines/{guideline_id}/notes", response_model=ManualNoteResponse, status_code=status.HTTP_201_CREATED)
+    def create_manual_note(
+        guideline_id: str,
+        payload: ManualNoteRequest,
+        settings: Settings = Depends(get_app_settings),
+        vector_cache: VectorIndexCache = Depends(get_vector_cache),
+        embedding_client: EmbeddingClient = Depends(get_embedding_client),
+    ) -> ManualNoteResponse:
+        try:
+            with db_session(settings.db_path) as conn:
+                chunk = add_manual_note(
+                    conn=conn,
+                    guideline_id=guideline_id,
+                    page_number=payload.page,
+                    text=payload.text,
+                    embedding_model=settings.embedding_model,
+                    embedding_client=embedding_client,
+                )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        vector_cache.invalidate()
+        return ManualNoteResponse(chunk=chunk, embedding_model=settings.embedding_model)
+
+    @api.get("/search", response_model=SearchResponse)
+    def search(
+        q: str = Query(default=""),
+        specialty: Optional[str] = Query(default=None),
+        top_k: Optional[int] = Query(default=None, ge=1, le=50),
+        settings: Settings = Depends(get_app_settings),
+        vector_cache: VectorIndexCache = Depends(get_vector_cache),
+        embedding_client: Optional[EmbeddingClient] = Depends(get_optional_embedding_client),
+    ) -> SearchResponse:
+        with db_session(settings.db_path) as conn:
+            cached = vector_cache.get_or_build(conn, settings.embedding_model)
+            if q.strip() and cached.matrix.size > 0 and embedding_client is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="LLM_API_KEY is not configured; cannot embed search query for vector search.",
+                )
+            return hybrid_search(
+                conn=conn,
+                index_cache=vector_cache,
+                query=q,
+                settings=settings,
+                embedding_client=embedding_client,
+                specialty=specialty,
+                top_k=top_k,
+            )
+
+    app.include_router(api)
+
+    @app.get("/healthz", include_in_schema=False)
+    def liveness() -> dict[str, str]:
+        return {"status": "ok"}
+
+    # Serve built React PWA at / with SPA fallback (never intercept /api/*)
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(full_path: str, settings: Settings = Depends(get_app_settings)):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found.")
+
+        dist_dir = settings.frontend_dist.resolve()
+        if not dist_dir.exists():
+            raise HTTPException(
+                status_code=404,
+                detail="Frontend build not found at frontend/dist. Run ./start.sh --rebuild or npm run build.",
+            )
+
+        if full_path:
+            candidate = (dist_dir / full_path).resolve()
+            if candidate.is_relative_to(dist_dir) and candidate.is_file():
+                return FileResponse(candidate)
+
+        index_file = dist_dir / "index.html"
+        if index_file.is_file():
+            return FileResponse(index_file)
+        raise HTTPException(status_code=404, detail="index.html not found in frontend/dist.")
+
+    return app
+
+
+app = create_app()
