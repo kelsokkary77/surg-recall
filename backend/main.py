@@ -22,16 +22,25 @@ from backend.models import (
     ChunkOut,
     ConsultRequest,
     ConsultResponse,
+    EmbedPendingResponse,
     GuidelineListResponse,
     GuidelineMetadataUpdate,
     GuidelineReport,
     GuidelineSummary,
     HealthResponse,
+    IllnessScriptListResponse,
     ManualNoteRequest,
     ManualNoteResponse,
+    NotionScriptsImportRequest,
+    NotionScriptsImportResponse,
     PageInspectResponse,
     PageReport,
     SearchResponse,
+)
+from backend.notion_scripts import (
+    embed_pending_chunks,
+    import_notion_illness_scripts,
+    list_illness_scripts,
 )
 from backend.rag import VectorIndexCache, hybrid_search
 
@@ -95,7 +104,11 @@ def require_app_token(
         )
 
 
-def _row_to_guideline_summary(row: sqlite3.Row, active_embedding_model: str) -> GuidelineSummary:
+def _row_to_guideline_summary(
+    row: sqlite3.Row,
+    active_embedding_model: str,
+    pending_embedding_count: int = 0,
+) -> GuidelineSummary:
     report = GuidelineReport.model_validate(json.loads(row["report_json"]))
     stored_model = str(row["embedding_model"])
     return GuidelineSummary(
@@ -108,6 +121,7 @@ def _row_to_guideline_summary(row: sqlite3.Row, active_embedding_model: str) -> 
         chunk_count=int(row["chunk_count"]),
         embedding_model=stored_model,
         re_index_needed=(stored_model != active_embedding_model),
+        pending_embedding_count=pending_embedding_count,
         flagged_page_count=report.flagged_page_count,
         report=report,
         created_at=row["created_at"],
@@ -143,6 +157,17 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
                     (settings.embedding_model,),
                 ).fetchone()[0]
             )
+            pending_embedding_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM chunks c
+                    JOIN guidelines g ON g.id = c.guideline_id
+                    WHERE c.embedding IS NULL AND g.embedding_model = ?
+                    """,
+                    (settings.embedding_model,),
+                ).fetchone()[0]
+            )
         return HealthResponse(
             status="ok",
             fts5=fts_ok,
@@ -151,6 +176,7 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
             guideline_count=guideline_count,
             chunk_count=chunk_count,
             re_index_needed_count=reindex_count,
+            pending_embedding_count=pending_embedding_count,
         )
 
     @api.get("/guidelines", response_model=GuidelineListResponse)
@@ -159,7 +185,23 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
             rows = conn.execute(
                 "SELECT * FROM guidelines ORDER BY created_at DESC"
             ).fetchall()
-        items = [_row_to_guideline_summary(r, settings.embedding_model) for r in rows]
+            pending_rows = conn.execute(
+                """
+                SELECT guideline_id, COUNT(*) AS cnt
+                FROM chunks
+                WHERE embedding IS NULL
+                GROUP BY guideline_id
+                """
+            ).fetchall()
+        pending_map = {str(r["guideline_id"]): int(r["cnt"]) for r in pending_rows}
+        items = [
+            _row_to_guideline_summary(
+                r,
+                settings.embedding_model,
+                pending_embedding_count=pending_map.get(str(r["id"]), 0),
+            )
+            for r in rows
+        ]
         return GuidelineListResponse(embedding_model=settings.embedding_model, guidelines=items)
 
     @api.post("/guidelines/upload", response_model=GuidelineSummary, status_code=status.HTTP_201_CREATED)
@@ -228,6 +270,69 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
         assert row is not None
         return _row_to_guideline_summary(row, settings.embedding_model)
 
+    @api.post("/guidelines/embed-pending", response_model=EmbedPendingResponse)
+    def embed_pending(
+        settings: Settings = Depends(get_app_settings),
+        vector_cache: VectorIndexCache = Depends(get_vector_cache),
+        embedding_client: EmbeddingClient = Depends(get_embedding_client),
+    ) -> EmbedPendingResponse:
+        try:
+            with db_session(settings.db_path) as conn:
+                result = embed_pending_chunks(
+                    conn=conn,
+                    settings=settings,
+                    embedding_client=embedding_client,
+                )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Pending embedding backfill failed: {type(exc).__name__}: {exc}",
+            ) from exc
+        if result.embedded_now > 0:
+            vector_cache.invalidate()
+        return result
+
+    @api.get("/illness-scripts", response_model=IllnessScriptListResponse)
+    def get_illness_scripts(
+        settings: Settings = Depends(get_app_settings),
+    ) -> IllnessScriptListResponse:
+        with db_session(settings.db_path) as conn:
+            return list_illness_scripts(conn)
+
+    @api.post(
+        "/illness-scripts/import",
+        response_model=NotionScriptsImportResponse,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def import_illness_scripts(
+        payload: NotionScriptsImportRequest,
+        settings: Settings = Depends(get_app_settings),
+        vector_cache: VectorIndexCache = Depends(get_vector_cache),
+        embedding_client: Optional[EmbeddingClient] = Depends(get_optional_embedding_client),
+    ) -> NotionScriptsImportResponse:
+        try:
+            with db_session(settings.db_path) as conn:
+                result = import_notion_illness_scripts(
+                    conn=conn,
+                    settings=settings,
+                    raw_scripts=payload.scripts,
+                    embedding_client=embedding_client,
+                    guideline_title=payload.guideline_title,
+                    specialty=payload.specialty,
+                    year=payload.year,
+                    embed_chunks=payload.embed_chunks,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Notion Illness Scripts import failed: {type(exc).__name__}: {exc}",
+            ) from exc
+
+        vector_cache.invalidate()
+        return result
+
     @api.patch("/guidelines/{guideline_id}", response_model=GuidelineSummary)
     def update_guideline_metadata(
         guideline_id: str,
@@ -291,6 +396,10 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
                 placeholders = ",".join("?" for _ in chunk_ids)
                 conn.execute(f"DELETE FROM chunks_fts WHERE chunk_id IN ({placeholders})", chunk_ids)
 
+            conn.execute(
+                "UPDATE illness_scripts SET page_number = NULL WHERE guideline_id = ?",
+                (guideline_id,),
+            )
             conn.execute("DELETE FROM guidelines WHERE id = ?", (guideline_id,))
 
         pdf_path = settings.pdfs_dir / f"{guideline_id}.pdf"

@@ -1,8 +1,10 @@
 import type {
   ConsultResponse,
+  EmbedPendingResponse,
   GuidelineListResponse,
   GuidelineSummary,
   HealthResponse,
+  IllnessScriptListResponse,
   ManualNoteResponse,
   PageInspectResponse,
   SearchResponse
@@ -190,4 +192,16 @@ export async function runConsult(
     body: JSON.stringify(payload)
   });
   return (await res.json()) as ConsultResponse;
+}
+
+export async function fetchIllnessScripts(): Promise<IllnessScriptListResponse> {
+  const res = await apiFetch("/api/illness-scripts");
+  return (await res.json()) as IllnessScriptListResponse;
+}
+
+export async function embedPendingChunks(): Promise<EmbedPendingResponse> {
+  const res = await apiFetch("/api/guidelines/embed-pending", {
+    method: "POST"
+  });
+  return (await res.json()) as EmbedPendingResponse;
 }

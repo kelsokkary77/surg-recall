@@ -654,6 +654,23 @@ def _enrich_with_dominant_management_chunks(
     return result[:top_k]
 
 
+def _embed_query_or_warn(
+    query: str,
+    settings: Settings,
+    embedding_client: EmbeddingClient,
+) -> tuple[list[list[float]], Optional[str]]:
+    """Embed a query string or fall back cleanly on provider RateLimitError."""
+    from openai import RateLimitError
+
+    try:
+        return embedding_client.embed([query], model=settings.embedding_model), None
+    except RateLimitError:
+        return [], (
+            f"Vector embedding quota exceeded ({settings.embedding_model}); "
+            "using BM25 keyword retrieval only (MIN_COSINE floor bypassed)."
+        )
+
+
 def consult_retrieve(
     conn: sqlite3.Connection,
     index_cache: VectorIndexCache,
@@ -663,8 +680,6 @@ def consult_retrieve(
     specialty: Optional[str] = None,
 ) -> ConsultRetrievalResult:
     """Retrieve BM25 top 15 + vector top 15, fuse with RRF, keep TOP_K, and track best cosine."""
-    from openai import RateLimitError
-
     clean_query = query.strip()
     top_k = max(1, settings.top_k)
     candidate_limit = 15
@@ -687,15 +702,9 @@ def consult_retrieve(
     retrieval_warning: Optional[str] = None
 
     if cached.matrix.size > 0 and embedding_client is not None:
-        try:
-            q_vectors = embedding_client.embed([clean_query], model=settings.embedding_model)
-        except RateLimitError:
-            q_vectors = []
+        q_vectors, retrieval_warning = _embed_query_or_warn(clean_query, settings, embedding_client)
+        if retrieval_warning is not None:
             best_cosine = None
-            retrieval_warning = (
-                f"Vector embedding quota exceeded ({settings.embedding_model}); "
-                "using BM25 keyword retrieval only (MIN_COSINE floor bypassed)."
-            )
         if q_vectors:
             raw_vector_hits = vector_search(
                 conn=conn,
@@ -776,7 +785,7 @@ def hybrid_search(
     vector_hits: list[SearchHit] = []
     cached = index_cache.get_or_build(conn, settings.embedding_model)
     if cached.matrix.size > 0 and embedding_client is not None:
-        q_vectors = embedding_client.embed([clean_query], model=settings.embedding_model)
+        q_vectors, _ = _embed_query_or_warn(clean_query, settings, embedding_client)
         if q_vectors:
             vector_hits = vector_search(
                 conn=conn,

@@ -26,6 +26,7 @@ export interface GuidelineSummary {
   chunk_count: number;
   embedding_model: string;
   re_index_needed: boolean;
+  pending_embedding_count?: number;
   flagged_page_count: number;
   report: GuidelineReport;
   created_at: string;
@@ -103,6 +104,7 @@ export interface HealthResponse {
   guideline_count: number;
   chunk_count: number;
   re_index_needed_count: number;
+  pending_embedding_count?: number;
 }
 
 export type ProbabilityTier = "High" | "Moderate" | "Must-Rule-Out";
@@ -176,4 +178,40 @@ export interface ConsultResponse {
   active_embedding_model: string;
   active_llm_model: string;
   created_at: string;
+}
+
+export interface IllnessScriptPrompt {
+  title: string;
+  prompt: string;
+  answer: string | null;
+}
+
+export interface IllnessScriptItem {
+  id: string;
+  notion_url: string | null;
+  condition: string;
+  system: string;
+  script_type: string;
+  priority: string;
+  guideline_source: string;
+  status: string;
+  times_tested: number;
+  last_reviewed: string | null;
+  guideline_id: string | null;
+  page_number: number | null;
+  summary_60s: string;
+  prompts: IllnessScriptPrompt[];
+  updated_at: string;
+}
+
+export interface IllnessScriptListResponse {
+  count: number;
+  scripts: IllnessScriptItem[];
+}
+
+export interface EmbedPendingResponse {
+  embedding_model: string;
+  embedded_now: number;
+  remaining_pending: number;
+  warning: string | null;
 }

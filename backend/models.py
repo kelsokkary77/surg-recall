@@ -41,6 +41,7 @@ class GuidelineSummary(BaseModel):
     chunk_count: int
     embedding_model: str
     re_index_needed: bool = False
+    pending_embedding_count: int = 0
     flagged_page_count: int = 0
     report: GuidelineReport
     created_at: str
@@ -141,6 +142,7 @@ class HealthResponse(BaseModel):
     guideline_count: int
     chunk_count: int
     re_index_needed_count: int
+    pending_embedding_count: int = 0
 
 
 class GuidelineMetadataUpdate(BaseModel):
@@ -295,3 +297,77 @@ class ConsultResponse(BaseModel):
     active_embedding_model: str = ""
     active_llm_model: str = ""
     created_at: str = ""
+
+
+class IllnessScriptPrompt(BaseModel):
+    """Structured cold-recall or follow-up prompt attached to an illness script."""
+
+    title: str
+    prompt: str
+    answer: Optional[str] = None
+
+
+class NotionScriptRawPayload(BaseModel):
+    """Raw page payload returned by Notion fetch MCP tool."""
+
+    title: str = ""
+    url: str = ""
+    text: str
+
+
+class NotionScriptsImportRequest(BaseModel):
+    """Request body for importing Notion illness scripts into Knowledge + Phase 3 storage."""
+
+    scripts: list[NotionScriptRawPayload] = Field(..., min_length=1)
+    guideline_title: str = Field(default="Notion Illness Scripts", min_length=1, max_length=300)
+    specialty: str = Field(default="General Surgery", min_length=1, max_length=120)
+    year: int = Field(default=2026, ge=1950, le=2100)
+    embed_chunks: bool = True
+
+
+class IllnessScriptItem(BaseModel):
+    """Structured Illness Script record ready for Search, Consult, and Phase 3 Active Recall."""
+
+    id: str
+    notion_url: Optional[str] = None
+    condition: str
+    system: str
+    script_type: str
+    priority: str
+    guideline_source: str
+    status: str
+    times_tested: int = 0
+    last_reviewed: Optional[str] = None
+    guideline_id: Optional[str] = None
+    page_number: Optional[int] = None
+    summary_60s: str = ""
+    prompts: list[IllnessScriptPrompt] = Field(default_factory=list)
+    updated_at: str = ""
+
+
+class IllnessScriptListResponse(BaseModel):
+    """List of synced Illness Scripts stored for Consult provenance and Phase 3 recall."""
+
+    count: int
+    scripts: list[IllnessScriptItem] = Field(default_factory=list)
+
+
+class NotionScriptsImportResponse(BaseModel):
+    """Result returned after importing Notion Illness Scripts."""
+
+    guideline: GuidelineSummary
+    scripts_imported: int
+    chunks_created: int
+    embedded_chunks: int
+    pending_embedding_chunks: int
+    warning: Optional[str] = None
+    scripts: list[IllnessScriptItem] = Field(default_factory=list)
+
+
+class EmbedPendingResponse(BaseModel):
+    """Result returned after backfilling NULL chunk embeddings."""
+
+    embedding_model: str
+    embedded_now: int
+    remaining_pending: int
+    warning: Optional[str] = None

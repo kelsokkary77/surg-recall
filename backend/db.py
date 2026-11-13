@@ -84,9 +84,30 @@ CREATE TABLE IF NOT EXISTS review_logs (
     FOREIGN KEY (card_id) REFERENCES recall_cards(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS illness_scripts (
+    id TEXT PRIMARY KEY,
+    notion_url TEXT UNIQUE,
+    condition TEXT NOT NULL,
+    system TEXT NOT NULL,
+    script_type TEXT NOT NULL,
+    priority TEXT NOT NULL,
+    guideline_source TEXT NOT NULL,
+    status TEXT NOT NULL,
+    times_tested INTEGER NOT NULL DEFAULT 0,
+    last_reviewed TEXT,
+    guideline_id TEXT,
+    page_number INTEGER,
+    summary_60s TEXT NOT NULL DEFAULT '',
+    markdown_content TEXT NOT NULL,
+    prompts_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (guideline_id) REFERENCES guidelines(id) ON DELETE SET NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_chunks_guideline_page ON chunks(guideline_id, page_number);
 CREATE INDEX IF NOT EXISTS idx_guidelines_specialty ON guidelines(specialty);
 CREATE INDEX IF NOT EXISTS idx_recall_cards_status_due ON recall_cards(status, due_date);
+CREATE INDEX IF NOT EXISTS idx_illness_scripts_system ON illness_scripts(system, priority);
 """
 
 
