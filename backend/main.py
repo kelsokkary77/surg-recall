@@ -7,6 +7,7 @@ import hmac
 import json
 import sqlite3
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -19,10 +20,17 @@ from backend.consult import ConsultLLMClient, OpenAIConsultLLMClient, run_consul
 from backend.db import db_session, init_db, verify_fts5
 from backend.ingest import EmbeddingClient, OpenAIEmbeddingClient, add_manual_note, ingest_guideline
 from backend.models import (
+    AnswerCheckRequest,
+    AnswerCheckResponse,
+    CardReviewRequest,
+    CardReviewResponse,
+    CardUpdateRequest,
     ChunkOut,
     ConsultRequest,
     ConsultResponse,
     EmbedPendingResponse,
+    GenerateScenarioRequest,
+    GenerateScenarioResponse,
     GuidelineListResponse,
     GuidelineMetadataUpdate,
     GuidelineReport,
@@ -35,7 +43,11 @@ from backend.models import (
     NotionScriptsImportResponse,
     PageInspectResponse,
     PageReport,
+    RecallCardOut,
     SearchResponse,
+    SeedScriptsResponse,
+    TrainQueueResponse,
+    TrainSummaryResponse,
 )
 from backend.notion_scripts import (
     embed_pending_chunks,
@@ -43,6 +55,17 @@ from backend.notion_scripts import (
     list_illness_scripts,
 )
 from backend.rag import VectorIndexCache, hybrid_search
+from backend.scenario_gen import (
+    create_card_from_consult,
+    evaluate_free_text_answer,
+    generate_scenario_cards,
+    get_train_summary,
+    list_train_queue,
+    mutate_card_scenario,
+    seed_cards_from_illness_scripts,
+    submit_card_review,
+    update_recall_card,
+)
 
 
 def get_app_settings(request: Request) -> Settings:
@@ -606,6 +629,187 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail=f"Consult failed: {type(exc).__name__}: {exc}",
                 ) from exc
+
+    @api.get("/train/summary", response_model=TrainSummaryResponse)
+    def train_summary(
+        settings: Settings = Depends(get_app_settings),
+    ) -> TrainSummaryResponse:
+        with db_session(settings.db_path) as conn:
+            return get_train_summary(conn)
+
+    @api.get("/train/queue", response_model=TrainQueueResponse)
+    def train_queue(
+        filter_mode: str = Query(default="due"),
+        system: Optional[str] = Query(default=None),
+        card_mode: Optional[str] = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+        settings: Settings = Depends(get_app_settings),
+    ) -> TrainQueueResponse:
+        with db_session(settings.db_path) as conn:
+            return list_train_queue(
+                conn=conn,
+                filter_mode=filter_mode,
+                system=system,
+                card_mode=card_mode,
+                limit=limit,
+            )
+
+    @api.post("/train/seed-scripts", response_model=SeedScriptsResponse)
+    def train_seed_scripts(
+        settings: Settings = Depends(get_app_settings),
+    ) -> SeedScriptsResponse:
+        try:
+            with db_session(settings.db_path) as conn:
+                return seed_cards_from_illness_scripts(conn)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/train/generate", response_model=GenerateScenarioResponse, status_code=status.HTTP_201_CREATED)
+    def train_generate(
+        payload: GenerateScenarioRequest,
+        settings: Settings = Depends(get_app_settings),
+        llm_client: Optional[ConsultLLMClient] = Depends(get_optional_llm_client),
+    ) -> GenerateScenarioResponse:
+        try:
+            with db_session(settings.db_path) as conn:
+                return generate_scenario_cards(
+                    conn=conn,
+                    settings=settings,
+                    llm_client=llm_client,
+                    req=payload,
+                )
+        except ValueError as exc:
+            msg = str(exc)
+            if "API key" in msg:
+                raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=msg) from exc
+            if "not found" in msg.lower():
+                raise HTTPException(status_code=404, detail=msg) from exc
+            raise HTTPException(status_code=400, detail=msg) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Scenario generation failed: {type(exc).__name__}: {exc}",
+            ) from exc
+
+    @api.post("/train/from-consult/{consult_id}", response_model=RecallCardOut, status_code=status.HTTP_201_CREATED)
+    def train_from_consult(
+        consult_id: str,
+        settings: Settings = Depends(get_app_settings),
+    ) -> RecallCardOut:
+        try:
+            with db_session(settings.db_path) as conn:
+                return create_card_from_consult(conn=conn, consult_id=consult_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.post("/train/cards/{card_id}/mutate", response_model=RecallCardOut)
+    def train_mutate_card(
+        card_id: str,
+        settings: Settings = Depends(get_app_settings),
+        llm_client: Optional[ConsultLLMClient] = Depends(get_optional_llm_client),
+    ) -> RecallCardOut:
+        if llm_client is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="LLM_API_KEY is not configured; cannot mutate scenario.",
+            )
+        try:
+            with db_session(settings.db_path) as conn:
+                return mutate_card_scenario(
+                    conn=conn,
+                    settings=settings,
+                    llm_client=llm_client,
+                    card_id=card_id,
+                )
+        except ValueError as exc:
+            msg = str(exc)
+            if "not found" in msg.lower():
+                raise HTTPException(status_code=404, detail=msg) from exc
+            raise HTTPException(status_code=400, detail=msg) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Card mutation failed: {type(exc).__name__}: {exc}",
+            ) from exc
+
+    @api.post("/train/cards/{card_id}/check-answer", response_model=AnswerCheckResponse)
+    def train_check_answer(
+        card_id: str,
+        payload: AnswerCheckRequest,
+        settings: Settings = Depends(get_app_settings),
+        llm_client: Optional[ConsultLLMClient] = Depends(get_optional_llm_client),
+    ) -> AnswerCheckResponse:
+        if llm_client is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="LLM_API_KEY is not configured; cannot check free-text answer.",
+            )
+        try:
+            with db_session(settings.db_path) as conn:
+                return evaluate_free_text_answer(
+                    conn=conn,
+                    settings=settings,
+                    llm_client=llm_client,
+                    card_id=card_id,
+                    user_answer=payload.user_answer,
+                    use_variant=payload.use_variant,
+                )
+        except ValueError as exc:
+            msg = str(exc)
+            if "not found" in msg.lower():
+                raise HTTPException(status_code=404, detail=msg) from exc
+            raise HTTPException(status_code=400, detail=msg) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Answer check failed: {type(exc).__name__}: {exc}",
+            ) from exc
+
+    @api.post("/train/cards/{card_id}/review", response_model=CardReviewResponse)
+    def train_review_card(
+        card_id: str,
+        payload: CardReviewRequest,
+        settings: Settings = Depends(get_app_settings),
+    ) -> CardReviewResponse:
+        try:
+            with db_session(settings.db_path) as conn:
+                return submit_card_review(conn=conn, card_id=card_id, req=payload)
+        except ValueError as exc:
+            msg = str(exc)
+            if "not found" in msg.lower():
+                raise HTTPException(status_code=404, detail=msg) from exc
+            raise HTTPException(status_code=400, detail=msg) from exc
+
+    @api.patch("/train/cards/{card_id}", response_model=RecallCardOut)
+    def train_update_card(
+        card_id: str,
+        payload: CardUpdateRequest,
+        settings: Settings = Depends(get_app_settings),
+    ) -> RecallCardOut:
+        try:
+            with db_session(settings.db_path) as conn:
+                return update_recall_card(conn=conn, card_id=card_id, payload=payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.delete("/train/cards/{card_id}")
+    def train_delete_card(
+        card_id: str,
+        settings: Settings = Depends(get_app_settings),
+    ) -> dict[str, Any]:
+        with db_session(settings.db_path) as conn:
+            existing = conn.execute(
+                "SELECT id FROM recall_cards WHERE id = ? AND deleted_at IS NULL",
+                (card_id,),
+            ).fetchone()
+            if existing is None:
+                raise HTTPException(status_code=404, detail="Recall card not found.")
+            now = datetime.now(timezone.utc).isoformat()
+            conn.execute(
+                "UPDATE recall_cards SET deleted_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, card_id),
+            )
+        return {"deleted": True, "id": card_id}
 
     app.include_router(api)
 

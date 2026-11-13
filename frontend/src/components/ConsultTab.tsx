@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
   BookOpen,
+  BookmarkPlus,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -12,7 +13,7 @@ import {
   Sparkles,
   Stethoscope
 } from "lucide-react";
-import { fetchGuidelines, runConsult } from "../api";
+import { createCardFromConsult, fetchGuidelines, runConsult } from "../api";
 import type { ConsultResponse, GuidelineSummary, VerifiedCitation } from "../types";
 
 const VIGNETTE_CHIPS: Array<{ label: string; insert: string }> = [
@@ -92,7 +93,7 @@ function UngroundedBadge() {
   );
 }
 
-export function ConsultTab() {
+export function ConsultTab({ onCardCreated }: { onCardCreated?: () => void } = {}) {
   const [guidelines, setGuidelines] = useState<GuidelineSummary[]>([]);
   const [vignette, setVignette] = useState("");
   const [specialtyFilter, setSpecialtyFilter] = useState("all");
@@ -102,6 +103,15 @@ export function ConsultTab() {
   const [result, setResult] = useState<ConsultResponse | null>(null);
   const [citationsOpen, setCitationsOpen] = useState(false);
   const [chunksOpen, setChunksOpen] = useState(false);
+  const [savingToTrain, setSavingToTrain] = useState(false);
+  const [savedCardId, setSavedCardId] = useState<string | null>(null);
+  const [saveTrainError, setSaveTrainError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSavingToTrain(false);
+    setSavedCardId(null);
+    setSaveTrainError(null);
+  }, [result?.consult_id]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -433,6 +443,44 @@ export function ConsultTab() {
                 <span>
                   best cosine {result.best_cosine.toFixed(3)} / floor {result.min_cosine.toFixed(2)}
                 </span>
+              )}
+              {!result.llm_skipped && result.consult_id && (
+                <button
+                  type="button"
+                  disabled={savingToTrain || Boolean(savedCardId)}
+                  onClick={async () => {
+                    setSavingToTrain(true);
+                    setSaveTrainError(null);
+                    try {
+                      const card = await createCardFromConsult(result.consult_id);
+                      setSavedCardId(card.id);
+                      onCardCreated?.();
+                    } catch (err) {
+                      setSaveTrainError(
+                        err instanceof Error ? err.message : "Failed to save card to Train."
+                      );
+                    } finally {
+                      setSavingToTrain(false);
+                    }
+                  }}
+                  className={
+                    savedCardId
+                      ? "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-sans font-semibold text-xs"
+                      : "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 font-sans font-semibold text-xs transition disabled:opacity-60"
+                  }
+                >
+                  {savingToTrain ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : savedCardId ? (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <BookmarkPlus className="w-3.5 h-3.5" />
+                  )}
+                  {savedCardId ? "Saved to Train" : savingToTrain ? "Saving..." : "Save to Train"}
+                </button>
+              )}
+              {saveTrainError && (
+                <span className="text-rose-300 font-sans text-xs">{saveTrainError}</span>
               )}
             </div>
           </div>

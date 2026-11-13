@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -371,3 +371,194 @@ class EmbedPendingResponse(BaseModel):
     embedded_now: int
     remaining_pending: int
     warning: Optional[str] = None
+
+
+CardMode = Literal[
+    "cold_recall",
+    "standard",
+    "trap_breaker",
+    "dual_source",
+    "escalation",
+    "rapid_fire",
+    "consult_derived",
+]
+CardStatus = Literal["draft", "approved", "archived"]
+
+
+class EscalationStep2(BaseModel):
+    """Second clinical step revealed during 2 AM Escalation scenarios."""
+
+    finding: str
+    question: str
+    expected_decision: str
+
+
+class ScenarioVariant(BaseModel):
+    """Mutated surface vignette preserving the same underlying guideline rule."""
+
+    scenario: str
+    prompt_question: str
+    key_mutation: str
+    escalation_step2: Optional[EscalationStep2] = None
+    citations: list[VerifiedCitation] = Field(default_factory=list)
+    generated_at_reps: int = 0
+    updated_at: str = ""
+
+
+class ScenarioDraftLLMCard(BaseModel):
+    """Raw structured scenario produced by LLM prior to deterministic citation verification."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    base_scenario: str
+    prompt_question: str
+    target_diagnosis: str
+    management_threshold: str
+    rationale_and_citation: str
+    escalation_step2: Optional[EscalationStep2] = None
+    citations: list[CitationInput] = Field(default_factory=list)
+
+
+class ScenarioBatchLLMOutput(BaseModel):
+    """Batch of LLM-generated surgical recall scenarios."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    cards: list[ScenarioDraftLLMCard] = Field(default_factory=list)
+
+
+class ScenarioMutateLLMOutput(BaseModel):
+    """Mutated clinical scenario output from LLM prior to citation verification."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    scenario: str
+    prompt_question: str
+    key_mutation: str
+    escalation_step2: Optional[EscalationStep2] = None
+    citations: list[CitationInput] = Field(default_factory=list)
+
+
+class AnswerCheckResponse(BaseModel):
+    """Quick structured feedback comparing user's typed recall against guideline thresholds."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    verdict: Literal["Strong", "Partial", "Missed Trap/Threshold"]
+    what_you_nailed: str
+    what_you_missed: str
+    critical_rule: str
+
+
+class RecallCardOut(BaseModel):
+    """Serialized Phase 3 recall card with FSRS schedule, citations, and variant state."""
+
+    id: str
+    source_consult_id: Optional[str] = None
+    script_id: Optional[str] = None
+    guideline_id: Optional[str] = None
+    specialty: str
+    card_mode: CardMode
+    priority_tag: str
+    base_scenario: str
+    prompt_question: str
+    target_diagnosis: str
+    management_threshold: str
+    rationale_and_citation: str
+    citations: list[VerifiedCitation] = Field(default_factory=list)
+    escalation_step2: Optional[EscalationStep2] = None
+    active_variant: Optional[ScenarioVariant] = None
+    status: CardStatus
+    grounded: bool
+    mutation_count: int = 0
+    fsrs_state: dict[str, Any] = Field(default_factory=dict)
+    interval_previews: dict[str, str] = Field(default_factory=dict)
+    needs_auto_mutation: bool = False
+    due_date: str
+    updated_at: str
+
+
+class TrainSummaryResponse(BaseModel):
+    """High-level Phase 3 queue counters and knowledge counts."""
+
+    due_count: int
+    approved_count: int
+    draft_count: int
+    archived_count: int
+    total_reviews: int
+    personal_miss_due: int
+    script_count: int
+    guideline_count: int
+
+
+class TrainQueueResponse(BaseModel):
+    """Ordered list of training/browsing cards."""
+
+    cards: list[RecallCardOut] = Field(default_factory=list)
+    due_count: int
+    total_matching: int
+
+
+class SeedScriptsResponse(BaseModel):
+    """Result from seeding recall cards from synced Notion Illness Scripts."""
+
+    created_count: int
+    skipped_existing: int
+    cards: list[RecallCardOut] = Field(default_factory=list)
+
+
+class GenerateScenarioRequest(BaseModel):
+    """Parameters for on-demand AI or offline Rapid-Fire scenario generation."""
+
+    script_id: Optional[str] = None
+    guideline_id: Optional[str] = None
+    system: Optional[str] = None
+    mode: CardMode = "standard"
+    count: int = Field(default=3, ge=1, le=5)
+    auto_approve_if_grounded: bool = True
+
+
+class GenerateScenarioResponse(BaseModel):
+    """Result from generating grounded surgical training scenarios."""
+
+    created_count: int
+    auto_approved_count: int
+    draft_count: int
+    cards: list[RecallCardOut] = Field(default_factory=list)
+    warning: Optional[str] = None
+
+
+class CardReviewRequest(BaseModel):
+    """Submit a 1..4 FSRS rating after reviewing a recall card."""
+
+    rating: Literal[1, 2, 3, 4]
+    response_text: Optional[str] = Field(default=None, max_length=4000)
+    card_mutated: bool = False
+
+
+class CardReviewResponse(BaseModel):
+    """Updated card schedule after submitting a review rating."""
+
+    card: RecallCardOut
+    interval_label: str
+    next_due: str
+    script_times_tested: Optional[int] = None
+
+
+class CardUpdateRequest(BaseModel):
+    """Edit card text, change status, or reset active mutation."""
+
+    status: Optional[CardStatus] = None
+    base_scenario: Optional[str] = Field(default=None, min_length=1, max_length=6000)
+    prompt_question: Optional[str] = Field(default=None, min_length=1, max_length=2000)
+    target_diagnosis: Optional[str] = Field(default=None, min_length=1, max_length=1000)
+    management_threshold: Optional[str] = Field(default=None, min_length=1, max_length=3000)
+    rationale_and_citation: Optional[str] = Field(default=None, min_length=1, max_length=4000)
+    clear_variant: bool = False
+
+
+class AnswerCheckRequest(BaseModel):
+    """Request quick AI feedback on user's recalled answer before revealing."""
+
+    user_answer: str = Field(..., min_length=1, max_length=4000)
+    use_variant: bool = True

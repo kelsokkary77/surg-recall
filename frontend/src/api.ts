@@ -1,13 +1,22 @@
 import type {
+  AnswerCheckResponse,
+  CardMode,
+  CardReviewResponse,
+  CardStatus,
   ConsultResponse,
   EmbedPendingResponse,
+  GenerateScenarioResponse,
   GuidelineListResponse,
   GuidelineSummary,
   HealthResponse,
   IllnessScriptListResponse,
   ManualNoteResponse,
   PageInspectResponse,
-  SearchResponse
+  RecallCardOut,
+  SearchResponse,
+  SeedScriptsResponse,
+  TrainQueueResponse,
+  TrainSummaryResponse
 } from "./types";
 
 const TOKEN_STORAGE_KEY = "surgrecall_app_token";
@@ -204,4 +213,111 @@ export async function embedPendingChunks(): Promise<EmbedPendingResponse> {
     method: "POST"
   });
   return (await res.json()) as EmbedPendingResponse;
+}
+
+export async function fetchTrainSummary(): Promise<TrainSummaryResponse> {
+  const res = await apiFetch("/api/train/summary");
+  return (await res.json()) as TrainSummaryResponse;
+}
+
+export async function fetchTrainQueue(params?: {
+  filterMode?: "due" | "approved" | "draft" | "archived" | "all";
+  system?: string;
+  cardMode?: string;
+  limit?: number;
+}): Promise<TrainQueueResponse> {
+  const sp = new URLSearchParams();
+  if (params?.filterMode) sp.set("filter_mode", params.filterMode);
+  if (params?.system && params.system !== "all") sp.set("system", params.system);
+  if (params?.cardMode && params.cardMode !== "all") sp.set("card_mode", params.cardMode);
+  if (params?.limit) sp.set("limit", String(params.limit));
+  const qs = sp.toString();
+  const res = await apiFetch(`/api/train/queue${qs ? `?${qs}` : ""}`);
+  return (await res.json()) as TrainQueueResponse;
+}
+
+export async function seedTrainFromScripts(): Promise<SeedScriptsResponse> {
+  const res = await apiFetch("/api/train/seed-scripts", { method: "POST" });
+  return (await res.json()) as SeedScriptsResponse;
+}
+
+export async function generateTrainScenarios(payload: {
+  script_id?: string | null;
+  guideline_id?: string | null;
+  system?: string | null;
+  mode: CardMode;
+  count: number;
+  auto_approve_if_grounded?: boolean;
+}): Promise<GenerateScenarioResponse> {
+  const res = await apiFetch("/api/train/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  return (await res.json()) as GenerateScenarioResponse;
+}
+
+export async function createCardFromConsult(consultId: string): Promise<RecallCardOut> {
+  const res = await apiFetch(`/api/train/from-consult/${encodeURIComponent(consultId)}`, {
+    method: "POST"
+  });
+  return (await res.json()) as RecallCardOut;
+}
+
+export async function mutateTrainCard(cardId: string): Promise<RecallCardOut> {
+  const res = await apiFetch(`/api/train/cards/${encodeURIComponent(cardId)}/mutate`, {
+    method: "POST"
+  });
+  return (await res.json()) as RecallCardOut;
+}
+
+export async function checkTrainAnswer(
+  cardId: string,
+  userAnswer: string,
+  useVariant = true
+): Promise<AnswerCheckResponse> {
+  const res = await apiFetch(`/api/train/cards/${encodeURIComponent(cardId)}/check-answer`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user_answer: userAnswer, use_variant: useVariant })
+  });
+  return (await res.json()) as AnswerCheckResponse;
+}
+
+export async function reviewTrainCard(
+  cardId: string,
+  payload: { rating: 1 | 2 | 3 | 4; response_text?: string; card_mutated?: boolean }
+): Promise<CardReviewResponse> {
+  const res = await apiFetch(`/api/train/cards/${encodeURIComponent(cardId)}/review`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  return (await res.json()) as CardReviewResponse;
+}
+
+export async function updateTrainCard(
+  cardId: string,
+  payload: {
+    status?: CardStatus;
+    base_scenario?: string;
+    prompt_question?: string;
+    target_diagnosis?: string;
+    management_threshold?: string;
+    rationale_and_citation?: string;
+    clear_variant?: boolean;
+  }
+): Promise<RecallCardOut> {
+  const res = await apiFetch(`/api/train/cards/${encodeURIComponent(cardId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  return (await res.json()) as RecallCardOut;
+}
+
+export async function deleteTrainCard(cardId: string): Promise<void> {
+  await apiFetch(`/api/train/cards/${encodeURIComponent(cardId)}`, {
+    method: "DELETE"
+  });
 }

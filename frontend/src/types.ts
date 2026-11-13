@@ -215,3 +215,112 @@ export interface EmbedPendingResponse {
   remaining_pending: number;
   warning: string | null;
 }
+
+export type CardMode =
+  | "cold_recall"
+  | "standard"
+  | "trap_breaker"
+  | "dual_source"
+  | "escalation"
+  | "rapid_fire"
+  | "consult_derived";
+
+export type CardStatus = "draft" | "approved" | "archived";
+
+export interface EscalationStep2 {
+  finding: string;
+  question: string;
+  expected_decision: string;
+}
+
+export interface ScenarioVariant {
+  scenario: string;
+  prompt_question: string;
+  key_mutation: string;
+  escalation_step2: EscalationStep2 | null;
+  citations: VerifiedCitation[];
+  generated_at_reps: number;
+  updated_at: string;
+}
+
+export interface FSRSCardState {
+  state: "new" | "learning" | "review" | "relearning";
+  stability: number;
+  difficulty: number;
+  elapsed_days: number;
+  scheduled_days: number;
+  reps: number;
+  lapses: number;
+  last_review: string | null;
+}
+
+export interface RecallCardOut {
+  id: string;
+  source_consult_id: string | null;
+  script_id: string | null;
+  guideline_id: string | null;
+  specialty: string;
+  card_mode: CardMode;
+  priority_tag: string;
+  base_scenario: string;
+  prompt_question: string;
+  target_diagnosis: string;
+  management_threshold: string;
+  rationale_and_citation: string;
+  citations: VerifiedCitation[];
+  escalation_step2: EscalationStep2 | null;
+  active_variant: ScenarioVariant | null;
+  status: CardStatus;
+  grounded: boolean;
+  mutation_count: number;
+  fsrs_state: FSRSCardState;
+  interval_previews: Record<string, string>;
+  needs_auto_mutation: boolean;
+  due_date: string;
+  updated_at: string;
+}
+
+export interface TrainSummaryResponse {
+  due_count: number;
+  approved_count: number;
+  draft_count: number;
+  archived_count: number;
+  total_reviews: number;
+  personal_miss_due: number;
+  script_count: number;
+  guideline_count: number;
+}
+
+export interface TrainQueueResponse {
+  cards: RecallCardOut[];
+  due_count: number;
+  total_matching: number;
+}
+
+export interface SeedScriptsResponse {
+  created_count: number;
+  skipped_existing: number;
+  cards: RecallCardOut[];
+}
+
+export interface GenerateScenarioResponse {
+  created_count: number;
+  auto_approved_count: number;
+  draft_count: number;
+  cards: RecallCardOut[];
+  warning: string | null;
+}
+
+export interface CardReviewResponse {
+  card: RecallCardOut;
+  interval_label: string;
+  next_due: string;
+  script_times_tested: number | null;
+}
+
+export interface AnswerCheckResponse {
+  verdict: "Strong" | "Partial" | "Missed Trap/Threshold";
+  what_you_nailed: string;
+  what_you_missed: string;
+  critical_rule: string;
+}

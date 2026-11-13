@@ -15,6 +15,7 @@ import type { GuidelineSummary, PageInspectResponse } from "../types";
 
 interface PageInspectorProps {
   guideline: GuidelineSummary;
+  initialPage?: number;
   onClose: () => void;
   onNoteAdded: () => void;
 }
@@ -32,8 +33,8 @@ const KIND_STYLES: Record<string, string> = {
   figure_summary: "bg-violet-500/15 text-violet-300 border-violet-500/40"
 };
 
-export function PageInspector({ guideline, onClose, onNoteAdded }: PageInspectorProps) {
-  const [pageNumber, setPageNumber] = useState<number>(1);
+export function PageInspector({ guideline, initialPage, onClose, onNoteAdded }: PageInspectorProps) {
+  const [pageNumber, setPageNumber] = useState<number>(initialPage ?? 1);
   const [data, setData] = useState<PageInspectResponse | null>(null);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);

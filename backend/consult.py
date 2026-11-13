@@ -8,9 +8,9 @@ import sqlite3
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional, Protocol, Sequence
+from typing import Any, Optional, Protocol, Sequence, TypeVar
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from backend.config import Settings
 from backend.ingest import EmbeddingClient
@@ -80,6 +80,9 @@ Return strictly valid JSON (no markdown fences or commentary) matching this exac
 }"""
 
 
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
 class ConsultLLMClient(Protocol):
     """Protocol for structured consult LLM completion providers."""
 
@@ -120,11 +123,12 @@ class OpenAIConsultLLMClient:
         messages: list[dict[str, str]],
         model: str,
         use_json_object_mode: bool = True,
+        temperature: float = 0.1,
     ) -> str:
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "temperature": 0.1,
+            "temperature": temperature,
         }
         if use_json_object_mode:
             kwargs["response_format"] = {"type": "json_object"}
@@ -132,12 +136,15 @@ class OpenAIConsultLLMClient:
         content = response.choices[0].message.content or ""
         return _strip_json_fences(content)
 
-    def generate_consult(
+    def generate_structured_json(
         self,
+        response_model: type[_ModelT],
         system_prompt: str,
         user_prompt: str,
         model: str,
-    ) -> ConsultLLMOutput:
+        temperature: float = 0.1,
+    ) -> _ModelT:
+        """Call chat completion in JSON mode with retry and Pydantic v2 validation."""
         from openai import BadRequestError, RateLimitError
 
         messages: list[dict[str, str]] = [
@@ -153,8 +160,9 @@ class OpenAIConsultLLMClient:
                     messages,
                     model=model,
                     use_json_object_mode=use_json_mode,
+                    temperature=temperature,
                 )
-                return ConsultLLMOutput.model_validate_json(raw_json)
+                return response_model.model_validate_json(raw_json)
             except BadRequestError as exc:
                 if use_json_mode and "response_format" in str(exc).lower():
                     use_json_mode = False
@@ -182,6 +190,20 @@ class OpenAIConsultLLMClient:
 
         assert last_error is not None
         raise last_error
+
+    def generate_consult(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        model: str,
+    ) -> ConsultLLMOutput:
+        return self.generate_structured_json(
+            response_model=ConsultLLMOutput,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            model=model,
+            temperature=0.1,
+        )
 
 
 def format_chunks_context(chunks: Sequence[SearchHit]) -> str:

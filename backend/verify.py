@@ -11,6 +11,7 @@ from typing import Sequence
 
 from backend.models import (
     ChunkKind,
+    CitationInput,
     ConsultLLMOutput,
     ConsultResponse,
     VerificationSummary,
@@ -117,13 +118,13 @@ class VerifiedConsultResult:
     verification: VerificationSummary
 
 
-def verify_consult_output(
+def verify_citations_against_chunks(
     conn: sqlite3.Connection,
-    raw_output: ConsultLLMOutput,
-    retrieved_chunk_ids: Sequence[str],
-) -> VerifiedConsultResult:
-    """Verify citations and evidence IDs against DB provenance for retrieved chunks."""
-    allowed_ids = {cid for cid in retrieved_chunk_ids if cid}
+    raw_citations: Sequence[CitationInput],
+    allowed_chunk_ids: Sequence[str],
+) -> tuple[list[VerifiedCitation], dict[str, sqlite3.Row]]:
+    """Verify citations as normalized substrings against retrieved SQLite chunks."""
+    allowed_ids = {cid for cid in allowed_chunk_ids if cid}
     db_chunks: dict[str, sqlite3.Row] = {}
     if allowed_ids:
         placeholders = ",".join("?" for _ in allowed_ids)
@@ -147,9 +148,8 @@ def verify_consult_output(
 
     verified_citations: list[VerifiedCitation] = []
     seen_citation_keys: set[tuple[str, str]] = set()
-    citations_returned = len(raw_output.citations)
 
-    for cit in raw_output.citations:
+    for cit in raw_citations:
         if cit.chunk_id not in allowed_ids:
             continue
         row = db_chunks.get(cit.chunk_id)
@@ -176,6 +176,22 @@ def verify_consult_output(
                 is_manual_note=is_manual,
             )
         )
+
+    return verified_citations, db_chunks
+
+
+def verify_consult_output(
+    conn: sqlite3.Connection,
+    raw_output: ConsultLLMOutput,
+    retrieved_chunk_ids: Sequence[str],
+) -> VerifiedConsultResult:
+    """Verify citations and evidence IDs against DB provenance for retrieved chunks."""
+    citations_returned = len(raw_output.citations)
+    verified_citations, db_chunks = verify_citations_against_chunks(
+        conn=conn,
+        raw_citations=raw_output.citations,
+        allowed_chunk_ids=retrieved_chunk_ids,
+    )
 
     valid_chunk_ids = set(db_chunks.keys())
     items_ungrounded = 0

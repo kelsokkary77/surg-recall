@@ -59,13 +59,19 @@ CREATE TABLE IF NOT EXISTS consult_history (
 CREATE TABLE IF NOT EXISTS recall_cards (
     id TEXT PRIMARY KEY,
     source_consult_id TEXT NULL,
+    script_id TEXT NULL,
+    guideline_id TEXT NULL,
     specialty TEXT NOT NULL,
+    card_mode TEXT NOT NULL DEFAULT 'standard',
+    priority_tag TEXT NOT NULL DEFAULT 'High-frequency',
     base_scenario TEXT NOT NULL,
     prompt_question TEXT NOT NULL,
     target_diagnosis TEXT NOT NULL,
     management_threshold TEXT NOT NULL,
     rationale_and_citation TEXT NOT NULL,
     citations_json TEXT NOT NULL,
+    escalation_step2_json TEXT NULL,
+    active_variant_json TEXT NULL,
     status TEXT NOT NULL CHECK (status IN ('draft', 'approved', 'archived')),
     grounded INTEGER NOT NULL DEFAULT 0,
     mutation_count INTEGER NOT NULL DEFAULT 0,
@@ -73,7 +79,9 @@ CREATE TABLE IF NOT EXISTS recall_cards (
     due_date TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     deleted_at TEXT NULL,
-    FOREIGN KEY (source_consult_id) REFERENCES consult_history(id) ON DELETE SET NULL
+    FOREIGN KEY (source_consult_id) REFERENCES consult_history(id) ON DELETE SET NULL,
+    FOREIGN KEY (script_id) REFERENCES illness_scripts(id) ON DELETE SET NULL,
+    FOREIGN KEY (guideline_id) REFERENCES guidelines(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS review_logs (
@@ -81,6 +89,9 @@ CREATE TABLE IF NOT EXISTS review_logs (
     card_id TEXT NOT NULL,
     rating INTEGER NOT NULL CHECK (rating IN (1, 2, 3, 4)),
     reviewed_at TEXT NOT NULL,
+    response_text TEXT NULL,
+    card_mutated INTEGER NOT NULL DEFAULT 0,
+    ai_feedback_json TEXT NULL,
     FOREIGN KEY (card_id) REFERENCES recall_cards(id) ON DELETE CASCADE
 );
 
@@ -109,6 +120,13 @@ CREATE INDEX IF NOT EXISTS idx_guidelines_specialty ON guidelines(specialty);
 CREATE INDEX IF NOT EXISTS idx_recall_cards_status_due ON recall_cards(status, due_date);
 CREATE INDEX IF NOT EXISTS idx_illness_scripts_system ON illness_scripts(system, priority);
 """
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl_type: str) -> None:
+    """Safely add a column to an existing SQLite table if missing."""
+    existing = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")
 
 
 def verify_fts5(conn: sqlite3.Connection | None = None) -> bool:
@@ -161,3 +179,19 @@ def init_db(db_path: Path) -> None:
     with db_session(db_path) as conn:
         verify_fts5(conn)
         conn.executescript(SCHEMA_SQL)
+        for col, ddl in (
+            ("script_id", "TEXT NULL"),
+            ("guideline_id", "TEXT NULL"),
+            ("card_mode", "TEXT NOT NULL DEFAULT 'standard'"),
+            ("priority_tag", "TEXT NOT NULL DEFAULT 'High-frequency'"),
+            ("escalation_step2_json", "TEXT NULL"),
+            ("active_variant_json", "TEXT NULL"),
+        ):
+            _ensure_column(conn, "recall_cards", col, ddl)
+        for col, ddl in (
+            ("response_text", "TEXT NULL"),
+            ("card_mutated", "INTEGER NOT NULL DEFAULT 0"),
+            ("ai_feedback_json", "TEXT NULL"),
+        ):
+            _ensure_column(conn, "review_logs", col, ddl)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_recall_cards_script ON recall_cards(script_id)")

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { BookMarked, BrainCircuit, Lock, Stethoscope, Wifi, WifiOff } from "lucide-react";
-import { ApiError, fetchHealth, getStoredToken, onUnauthorized, setStoredToken } from "./api";
+import { ApiError, fetchHealth, fetchTrainSummary, getStoredToken, onUnauthorized, setStoredToken } from "./api";
 import { ConsultTab } from "./components/ConsultTab";
 import { LibraryTab } from "./components/LibraryTab";
 import { TokenGate } from "./components/TokenGate";
+import { TrainTab } from "./components/TrainTab";
 
 type TabId = "consult" | "train" | "library";
 
@@ -14,6 +15,15 @@ export function App() {
   );
   const [authState, setAuthState] = useState<"checking" | "authenticated" | "locked">("checking");
   const [authError, setAuthError] = useState<string | null>(null);
+  const [trainDueCount, setTrainDueCount] = useState<number>(0);
+
+  const refreshTrainDueCount = useCallback(() => {
+    void fetchTrainSummary()
+      .then((summary) => setTrainDueCount(summary.due_count))
+      .catch(() => {
+        // Non-blocking badge refresh.
+      });
+  }, []);
 
   const verifyAuth = useCallback(async () => {
     const token = getStoredToken();
@@ -26,6 +36,7 @@ export function App() {
       await fetchHealth(token);
       setAuthState("authenticated");
       setAuthError(null);
+      refreshTrainDueCount();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setAuthState("locked");
@@ -119,20 +130,9 @@ export function App() {
       <main className="flex-1 max-w-4xl w-full mx-auto px-4 pt-4 pb-32">
         {activeTab === "library" && <LibraryTab />}
 
-        {activeTab === "consult" && <ConsultTab />}
+        {activeTab === "consult" && <ConsultTab onCardCreated={refreshTrainDueCount} />}
 
-        {activeTab === "train" && (
-          <section className="bg-surface border border-borderSubtle rounded-2xl p-6 space-y-3">
-            <div className="flex items-center gap-2.5 text-sky-400">
-              <BrainCircuit className="w-5 h-5" />
-              <h2 className="text-base font-bold text-white">Train — Phase 3</h2>
-            </div>
-            <p className="text-sm text-slate-300 leading-relaxed">
-              Active-recall surgical flashcards scheduled by FSRS with guideline-grounded case
-              mutations activate in Phase 3.
-            </p>
-          </section>
-        )}
+        {activeTab === "train" && <TrainTab onDueCountChange={setTrainDueCount} />}
       </main>
 
       {/* Persistent Footer + Bottom Tabs */}
@@ -162,7 +162,14 @@ export function App() {
                 }`}
               >
                 <Icon className="w-5 h-5" />
-                <span className="text-xs font-semibold">{label}</span>
+                <span className="text-xs font-semibold inline-flex items-center gap-1">
+                  {label}
+                  {id === "train" && trainDueCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/40 text-[10px] font-mono leading-none">
+                      {trainDueCount}
+                    </span>
+                  )}
+                </span>
               </button>
             );
           })}
