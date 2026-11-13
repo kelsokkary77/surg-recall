@@ -72,9 +72,11 @@ class OpenAIEmbeddingClient:
             try:
                 return self._embed_single_call(texts, model=model)
             except RateLimitError as exc:
+                msg = str(exc)
+                if "per day" in msg.lower() or re.search(r"retry in \d+\s*[hm]", msg, re.IGNORECASE):
+                    raise
                 if attempt >= max_retries:
                     raise
-                msg = str(exc)
                 match = re.search(r"retry in (\d+(?:\.\d+)?)s", msg, re.IGNORECASE)
                 delay = (float(match.group(1)) + 1.5) if match else (15.0 * (attempt + 1))
                 time.sleep(min(65.0, max(1.0, delay)))

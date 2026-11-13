@@ -412,6 +412,87 @@ def vector_search(
     return hits
 
 
+@dataclass
+class ConsultRetrievalResult:
+    """Retrieval output for consult: fused top-K chunks plus pre-threshold best cosine."""
+
+    retrieved_chunks: list[SearchHit]
+    best_cosine: Optional[float]
+    re_index_needed_guidelines: list[ReindexNotice]
+    sanitized_fts_query: str
+
+
+def consult_retrieve(
+    conn: sqlite3.Connection,
+    index_cache: VectorIndexCache,
+    query: str,
+    settings: Settings,
+    embedding_client: Optional[EmbeddingClient],
+    specialty: Optional[str] = None,
+) -> ConsultRetrievalResult:
+    """Retrieve BM25 top 15 + vector top 15, fuse with RRF, keep TOP_K, and track best cosine."""
+    clean_query = query.strip()
+    top_k = max(1, settings.top_k)
+    candidate_limit = 15
+    sanitized = sanitize_fts_query(clean_query)
+    re_index_notices = get_reindexed_notices(conn, settings.embedding_model)
+
+    if not clean_query:
+        return ConsultRetrievalResult(
+            retrieved_chunks=[],
+            best_cosine=None,
+            re_index_needed_guidelines=re_index_notices,
+            sanitized_fts_query=sanitized,
+        )
+
+    bm25_hits = bm25_search(conn, sanitized, specialty=specialty, limit=candidate_limit)
+
+    raw_vector_hits: list[SearchHit] = []
+    cached = index_cache.get_or_build(conn, settings.embedding_model)
+    best_cosine: Optional[float] = 0.0 if cached.matrix.size > 0 else None
+
+    if cached.matrix.size > 0 and embedding_client is not None:
+        q_vectors = embedding_client.embed([clean_query], model=settings.embedding_model)
+        if q_vectors:
+            raw_vector_hits = vector_search(
+                conn=conn,
+                index_cache=index_cache,
+                query_embedding=q_vectors[0],
+                active_embedding_model=settings.embedding_model,
+                specialty=specialty,
+                limit=candidate_limit,
+                min_cosine=0.0,
+            )
+            if raw_vector_hits and raw_vector_hits[0].cosine_score is not None:
+                best_cosine = raw_vector_hits[0].cosine_score
+
+    filtered_vector_hits = [
+        h for h in raw_vector_hits if (h.cosine_score or 0.0) >= settings.min_cosine
+    ]
+    fused_hits = rrf_fuse(bm25_hits, filtered_vector_hits, k=60, limit=top_k)
+
+    # Always return retrieved chunks even when cosine floor filters out vector candidates
+    if not fused_hits and raw_vector_hits:
+        fused_hits = rrf_fuse(bm25_hits, raw_vector_hits, k=60, limit=top_k)
+    elif fused_hits and raw_vector_hits:
+        raw_cos_by_id = {
+            h.chunk_id: h.cosine_score for h in raw_vector_hits if h.cosine_score is not None
+        }
+        fused_hits = [
+            h.model_copy(update={"cosine_score": raw_cos_by_id[h.chunk_id]})
+            if h.cosine_score is None and h.chunk_id in raw_cos_by_id
+            else h
+            for h in fused_hits
+        ]
+
+    return ConsultRetrievalResult(
+        retrieved_chunks=fused_hits,
+        best_cosine=best_cosine,
+        re_index_needed_guidelines=re_index_notices,
+        sanitized_fts_query=sanitized,
+    )
+
+
 def hybrid_search(
     conn: sqlite3.Connection,
     index_cache: VectorIndexCache,

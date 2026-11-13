@@ -15,10 +15,13 @@ from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPExcepti
 from fastapi.responses import FileResponse
 
 from backend.config import Settings, get_settings
+from backend.consult import ConsultLLMClient, OpenAIConsultLLMClient, run_consult
 from backend.db import db_session, init_db, verify_fts5
 from backend.ingest import EmbeddingClient, OpenAIEmbeddingClient, add_manual_note, ingest_guideline
 from backend.models import (
     ChunkOut,
+    ConsultRequest,
+    ConsultResponse,
     GuidelineListResponse,
     GuidelineMetadataUpdate,
     GuidelineReport,
@@ -66,6 +69,16 @@ def get_optional_embedding_client(settings: Settings = Depends(get_app_settings)
     return OpenAIEmbeddingClient(
         api_key=api_key,
         base_url=settings.effective_embedding_base_url or None,
+    )
+
+
+def get_optional_llm_client(settings: Settings = Depends(get_app_settings)) -> Optional[ConsultLLMClient]:
+    """Return an OpenAI-compatible consult LLM client if LLM_API_KEY is configured, else None."""
+    if not settings.llm_api_key:
+        return None
+    return OpenAIConsultLLMClient(
+        api_key=settings.llm_api_key,
+        base_url=settings.llm_base_url or None,
     )
 
 
@@ -440,6 +453,49 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail=f"Search failed: {type(exc).__name__}: {exc}",
+                ) from exc
+
+    @api.post("/consult", response_model=ConsultResponse)
+    def consult(
+        payload: ConsultRequest,
+        settings: Settings = Depends(get_app_settings),
+        vector_cache: VectorIndexCache = Depends(get_vector_cache),
+        embedding_client: Optional[EmbeddingClient] = Depends(get_optional_embedding_client),
+        llm_client: Optional[ConsultLLMClient] = Depends(get_optional_llm_client),
+    ) -> ConsultResponse:
+        clean_vignette = payload.vignette.strip()
+        if not clean_vignette:
+            raise HTTPException(status_code=400, detail="Vignette is required.")
+
+        with db_session(settings.db_path) as conn:
+            cached = vector_cache.get_or_build(conn, settings.embedding_model)
+            if cached.matrix.size > 0 and embedding_client is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="EMBEDDING_API_KEY (or LLM_API_KEY) is not configured; cannot embed vignette for vector search.",
+                )
+            try:
+                return run_consult(
+                    conn=conn,
+                    index_cache=vector_cache,
+                    vignette=clean_vignette,
+                    settings=settings,
+                    embedding_client=embedding_client,
+                    llm_client=llm_client,
+                    specialty_filter=payload.specialty_filter,
+                )
+            except ValueError as exc:
+                msg = str(exc)
+                if "API key" in msg:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=msg,
+                    ) from exc
+                raise HTTPException(status_code=400, detail=msg) from exc
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Consult failed: {type(exc).__name__}: {exc}",
                 ) from exc
 
     app.include_router(api)

@@ -10,6 +10,7 @@ venv/
 .env
 data/*
 !data/.gitkeep
+eval/report-*
 
 # Frontend
 frontend/node_modules/

@@ -104,3 +104,75 @@ export interface HealthResponse {
   chunk_count: number;
   re_index_needed_count: number;
 }
+
+export type ProbabilityTier = "High" | "Moderate" | "Must-Rule-Out";
+export type WorkupPriority = "STAT" | "Urgent" | "Routine";
+
+export interface DifferentialItem {
+  condition: string;
+  probability_tier: ProbabilityTier;
+  discriminating_features: string;
+  evidence_chunk_ids: string[];
+  ungrounded: boolean;
+}
+
+export interface WorkupItem {
+  test: string;
+  target_finding: string;
+  priority: WorkupPriority;
+  evidence_chunk_ids: string[];
+  ungrounded: boolean;
+}
+
+export interface ManagementAlgorithm {
+  unstable_patient: string;
+  stable_patient: string;
+  operative_trigger: string;
+  evidence_chunk_ids: string[];
+  ungrounded: boolean;
+}
+
+export interface PearlItem {
+  text: string;
+  evidence_chunk_ids: string[];
+  ungrounded: boolean;
+}
+
+export interface VerifiedCitation {
+  chunk_id: string;
+  exact_excerpt: string;
+  guideline_id: string;
+  guideline_title: string;
+  page_number: number;
+  section: string;
+  kind: ChunkKind;
+  is_manual_note: boolean;
+}
+
+export interface VerificationSummary {
+  citations_returned: number;
+  citations_verified: number;
+  items_ungrounded: number;
+}
+
+export interface ConsultResponse {
+  consult_id: string;
+  vignette: string;
+  specialty_filter: string | null;
+  ranked_differential: DifferentialItem[];
+  discriminating_workup: WorkupItem[];
+  management_algorithm: ManagementAlgorithm | null;
+  surgical_pearls_and_pitfalls: PearlItem[];
+  citations: VerifiedCitation[];
+  insufficient_evidence: boolean;
+  evidence_gap_note: string | null;
+  verification: VerificationSummary;
+  retrieved_chunks: SearchHit[];
+  re_index_needed_guidelines: ReindexNotice[];
+  best_cosine: number | null;
+  min_cosine: number;
+  llm_skipped: boolean;
+  active_embedding_model: string;
+  active_llm_model: string;
+  created_at: string;
+}

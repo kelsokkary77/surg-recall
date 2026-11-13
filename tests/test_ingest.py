@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pymupdf
+import pytest
 
 from backend.ingest import (
     OpenAIEmbeddingClient,
@@ -372,6 +373,36 @@ class TestOpenAIEmbeddingIndexHandling:
         out = client.embed([f"t{i}" for i in range(32)], model="gemini-embedding-001")
         assert len(out) == 32
         assert calls == [32, 16, 16]
+
+    def test_fast_fails_without_sleep_on_daily_quota(self, monkeypatch) -> None:
+        import httpx
+        from openai import RateLimitError
+
+        slept: list[float] = []
+        calls = 0
+
+        class FakeEmbeddingsAPI:
+            def create(self, model, input):
+                nonlocal calls
+                calls += 1
+                req = httpx.Request("POST", "https://example.com/embeddings")
+                resp = httpx.Response(429, request=req)
+                raise RateLimitError(
+                    "Embed content requests per day limit exceeded. Please retry in 15h54m12s.",
+                    response=resp,
+                    body=None,
+                )
+
+        class FakeOpenAI:
+            embeddings = FakeEmbeddingsAPI()
+
+        monkeypatch.setattr("backend.ingest.time.sleep", lambda sec: slept.append(sec))
+        client = OpenAIEmbeddingClient.__new__(OpenAIEmbeddingClient)
+        client._client = FakeOpenAI()
+        with pytest.raises(RateLimitError):
+            client.embed(["acute cholecystitis"], model="gemini-embedding-001")
+        assert calls == 1
+        assert slept == []
 
 
 class TestBackMatterAndCitationFiltering:

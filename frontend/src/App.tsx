@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { BookMarked, BrainCircuit, Lock, Stethoscope, Wifi, WifiOff } from "lucide-react";
 import { ApiError, fetchHealth, getStoredToken, onUnauthorized, setStoredToken } from "./api";
+import { ConsultTab } from "./components/ConsultTab";
 import { LibraryTab } from "./components/LibraryTab";
 import { TokenGate } from "./components/TokenGate";
 
 type TabId = "consult" | "train" | "library";
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<TabId>("library");
+  const [activeTab, setActiveTab] = useState<TabId>("consult");
   const [online, setOnline] = useState<boolean>(
     typeof navigator !== "undefined" ? navigator.onLine : true
   );
@@ -118,26 +119,7 @@ export function App() {
       <main className="flex-1 max-w-4xl w-full mx-auto px-4 pt-4 pb-32">
         {activeTab === "library" && <LibraryTab />}
 
-        {activeTab === "consult" && (
-          <section className="bg-surface border border-borderSubtle rounded-2xl p-6 space-y-3">
-            <div className="flex items-center gap-2.5 text-sky-400">
-              <Stethoscope className="w-5 h-5" />
-              <h2 className="text-base font-bold text-white">Consult — Phase 2</h2>
-            </div>
-            <p className="text-sm text-slate-300 leading-relaxed">
-              Guideline-grounded clinical decision support with strict citation verification and
-              abstention checks activates in Phase 2. Upload and inspect your guideline PDFs in the{" "}
-              <button
-                type="button"
-                onClick={() => setActiveTab("library")}
-                className="text-sky-400 underline font-medium"
-              >
-                Library
-              </button>{" "}
-              tab first.
-            </p>
-          </section>
-        )}
+        {activeTab === "consult" && <ConsultTab />}
 
         {activeTab === "train" && (
           <section className="bg-surface border border-borderSubtle rounded-2xl p-6 space-y-3">

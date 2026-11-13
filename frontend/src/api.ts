@@ -1,4 +1,5 @@
 import type {
+  ConsultResponse,
   GuidelineListResponse,
   GuidelineSummary,
   HealthResponse,
@@ -173,4 +174,20 @@ export async function searchGuidelines(
   }
   const res = await apiFetch(`/api/search?${searchParams.toString()}`);
   return (await res.json()) as SearchResponse;
+}
+
+export async function runConsult(
+  vignette: string,
+  specialtyFilter?: string
+): Promise<ConsultResponse> {
+  const payload: { vignette: string; specialty_filter?: string } = { vignette };
+  if (specialtyFilter && specialtyFilter !== "all") {
+    payload.specialty_filter = specialtyFilter;
+  }
+  const res = await apiFetch("/api/consult", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  return (await res.json()) as ConsultResponse;
 }
