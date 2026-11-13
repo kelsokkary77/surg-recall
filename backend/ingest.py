@@ -418,14 +418,74 @@ def chunk_text_segments(
     return chunks
 
 
-def _extract_dict_lines_by_block(page: pymupdf.Page) -> dict[int, list[tuple[str, float, bool]]]:
-    """Extract per-block lines with dominant font size and bold status from PyMuPDF dict."""
-    result: dict[int, list[tuple[str, float, bool]]] = {}
+def _join_lines(lines: Sequence[str]) -> str:
+    """Join wrapped PDF lines into a paragraph, de-hyphenating soft line-end wraps."""
+    if not lines:
+        return ""
+    out = lines[0].strip()
+    for raw_next in lines[1:]:
+        nxt = raw_next.strip()
+        if not nxt:
+            continue
+        if (
+            out.endswith("-")
+            and len(out) >= 2
+            and out[-2].isalpha()
+            and nxt[0].islower()
+        ):
+            out = out[:-1] + nxt
+        else:
+            out = f"{out} {nxt}"
+    return _normalize_whitespace(out)
+
+
+def _extract_table_markdown(page: pymupdf.Page, tab: Any) -> str:
+    """Extract a PyMuPDF table as clean Markdown, preserving word spaces inside cells."""
+    raw_md = (tab.to_markdown() or "").strip()
+    rows = getattr(tab, "rows", None)
+    if not rows:
+        return raw_md
+
+    # Build grid using clip-text per cell so tight fonts don't lose word boundaries
+    table_rows: list[list[str]] = []
+    for row in rows:
+        row_cells: list[str] = []
+        for cell_bbox in row.cells:
+            if cell_bbox is None:
+                row_cells.append("")
+            else:
+                cell_text = page.get_text("text", clip=pymupdf.Rect(cell_bbox))
+                clean = _join_lines(cell_text.splitlines())
+                clean = clean.replace("|", "\\|")
+                row_cells.append(clean)
+        if any(c for c in row_cells):
+            table_rows.append(row_cells)
+
+    if not table_rows:
+        return raw_md
+
+    col_count = max(len(r) for r in table_rows)
+    if col_count == 0:
+        return raw_md
+
+    norm_rows = [r + [""] * (col_count - len(r)) for r in table_rows]
+    header = "| " + " | ".join(norm_rows[0]) + " |"
+    sep = "| " + " | ".join("---" for _ in range(col_count)) + " |"
+    body = ["| " + " | ".join(r) + " |" for r in norm_rows[1:]]
+    return "\n".join([header, sep, *body]).strip()
+
+
+def _extract_dict_blocks(
+    page: pymupdf.Page,
+) -> list[tuple[tuple[float, float, float, float], list[tuple[str, float, bool]]]]:
+    """Extract text blocks with bbox and per-line font/bold metadata from PyMuPDF dict."""
+    result: list[tuple[tuple[float, float, float, float], list[tuple[str, float, bool]]]] = []
     page_dict = page.get_text("dict", sort=True)
     for blk in page_dict.get("blocks", []):
         if blk.get("type", 0) != 0:
             continue
-        bno = blk.get("number", -1)
+        raw_bbox = blk.get("bbox", (0.0, 0.0, 0.0, 0.0))
+        bbox = (float(raw_bbox[0]), float(raw_bbox[1]), float(raw_bbox[2]), float(raw_bbox[3]))
         lines_out: list[tuple[str, float, bool]] = []
         for line in blk.get("lines", []):
             spans = line.get("spans", [])
@@ -454,8 +514,115 @@ def _extract_dict_lines_by_block(page: pymupdf.Page) -> dict[int, list[tuple[str
             dominant_size = max(weighted_sizes, key=lambda x: x[1])[0] if weighted_sizes else 11.0
             is_bold = (bold_chars / total_chars) >= 0.6
             lines_out.append((line_text, dominant_size, is_bold))
-        result[bno] = lines_out
+        result.append((bbox, lines_out))
     return result
+
+
+def _match_dict_lines(
+    block_bbox: tuple[float, float, float, float],
+    dict_blocks: Sequence[tuple[tuple[float, float, float, float], list[tuple[str, float, bool]]]],
+    used_indices: set[int],
+) -> list[tuple[str, float, bool]]:
+    """Match a text block from get_text('blocks') to its dict block by bbox overlap (never by block_no)."""
+    best_idx: int | None = None
+    best_score = -1.0
+    blk_area = _rect_area(block_bbox)
+
+    for idx, (dbbox, _lines) in enumerate(dict_blocks):
+        if idx in used_indices:
+            continue
+        if (
+            abs(block_bbox[0] - dbbox[0]) < 1.0
+            and abs(block_bbox[1] - dbbox[1]) < 1.0
+            and abs(block_bbox[2] - dbbox[2]) < 1.0
+            and abs(block_bbox[3] - dbbox[3]) < 1.0
+        ):
+            used_indices.add(idx)
+            return dict_blocks[idx][1]
+
+        inter = _rect_intersection_area(block_bbox, dbbox)
+        if inter > 0:
+            union = blk_area + _rect_area(dbbox) - inter
+            iou = inter / union if union > 0 else 0.0
+            if iou > best_score:
+                best_score = iou
+                best_idx = idx
+
+    if best_idx is not None and best_score >= 0.5:
+        used_indices.add(best_idx)
+        return dict_blocks[best_idx][1]
+    return []
+
+
+def order_blocks_reading_order(
+    blocks: Sequence[tuple[tuple[float, float, float, float], str, list[tuple[str, float, bool]]]],
+    page_width: float,
+    page_height: float,
+    body_median_size: float = 0.0,
+) -> list[tuple[tuple[float, float, float, float], str, list[tuple[str, float, bool]]]]:
+    """
+    Order text blocks cleanly for both single-column and two-column pages.
+
+    On two-column pages, full-width spanning blocks act as horizontal band dividers;
+    within each band, all left-column blocks precede all right-column blocks top-to-bottom,
+    and small bottom-of-page footnote blocks are deferred after the columns in that band.
+    """
+    if len(blocks) <= 1 or page_width <= 0:
+        return list(blocks)
+
+    bboxes = [b[0] for b in blocks]
+    if not detect_possible_two_column(bboxes, page_width, page_height):
+        return list(blocks)
+
+    left_edge = page_width * 0.52
+    right_edge = page_width * 0.48
+
+    ordered: list[tuple[tuple[float, float, float, float], str, list[tuple[str, float, bool]]]] = []
+    band_left: list[tuple[tuple[float, float, float, float], str, list[tuple[str, float, bool]]]] = []
+    band_right: list[tuple[tuple[float, float, float, float], str, list[tuple[str, float, bool]]]] = []
+    band_footnotes: list[tuple[tuple[float, float, float, float], str, list[tuple[str, float, bool]]]] = []
+
+    def is_bottom_footnote(
+        bbox: tuple[float, float, float, float],
+        lines: Sequence[tuple[str, float, bool]],
+    ) -> bool:
+        if page_height <= 0 or body_median_size <= 0 or not lines:
+            return False
+        if bbox[1] < 0.72 * page_height:
+            return False
+        max_size = max(sz for _txt, sz, _b in lines)
+        return max_size <= body_median_size * 0.84
+
+    def flush_band() -> None:
+        if band_left:
+            band_left.sort(key=lambda item: (item[0][1], item[0][0]))
+            ordered.extend(band_left)
+            band_left.clear()
+        if band_right:
+            band_right.sort(key=lambda item: (item[0][1], item[0][0]))
+            ordered.extend(band_right)
+            band_right.clear()
+        if band_footnotes:
+            band_footnotes.sort(key=lambda item: (item[0][1], item[0][0]))
+            ordered.extend(band_footnotes)
+            band_footnotes.clear()
+
+    # Process in baseline y0, x0 order
+    for item in sorted(blocks, key=lambda it: (it[0][1], it[0][0])):
+        x0, _y0, x1, _y1 = item[0]
+        if is_bottom_footnote(item[0], item[2]):
+            band_footnotes.append(item)
+        elif x1 <= left_edge and x0 < right_edge:
+            band_left.append(item)
+        elif x0 >= right_edge and x1 > left_edge:
+            band_right.append(item)
+        else:
+            # Full-width or center-spanning block: flush current left/right band above it
+            flush_band()
+            ordered.append(item)
+
+    flush_band()
+    return ordered
 
 
 def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], list[DraftChunk], GuidelineReport]:
@@ -471,7 +638,9 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
         page_widths: list[float] = []
         page_rects: list[tuple[float, float, float, float]] = []
         page_tables: list[list[tuple[tuple[float, float, float, float], str]]] = []
-        page_dict_lines: list[dict[int, list[tuple[str, float, bool]]]] = []
+        page_matched_blocks: list[
+            list[tuple[tuple[float, float, float, float], str, list[tuple[str, float, bool]]]]
+        ] = []
         page_image_bboxes: list[list[tuple[float, float, float, float]]] = []
         all_span_sizes: list[float] = []
 
@@ -486,7 +655,7 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
             try:
                 finder = page.find_tables()
                 for tab in finder.tables:
-                    md = (tab.to_markdown() or "").strip()
+                    md = _extract_table_markdown(page, tab)
                     if md:
                         tb = tuple(float(v) for v in tab.bbox)
                         found_tables.append((tb, md))
@@ -494,23 +663,29 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
                 found_tables = []
             page_tables.append(found_tables)
 
-            # 2. Extract baseline reading-order blocks and font metadata
+            # 2. Extract baseline reading-order blocks and match dict metadata by bbox
             blocks = [tuple(b) for b in page.get_text("blocks", sort=True)]
             raw_pages_blocks.append(blocks)
-            dict_lines = _extract_dict_lines_by_block(page)
-            page_dict_lines.append(dict_lines)
+            dict_blocks = _extract_dict_blocks(page)
+            used_dict: set[int] = set()
+            matched_page: list[
+                tuple[tuple[float, float, float, float], str, list[tuple[str, float, bool]]]
+            ] = []
 
             table_bboxes = [tb for tb, _ in found_tables]
-            for x0, y0, x1, y1, _txt, bno, btype in blocks:
+            for x0, y0, x1, y1, raw_text, _bno, btype in blocks:
                 if btype != 0:
                     continue
-                if _bbox_overlaps_any((x0, y0, x1, y1), table_bboxes):
+                bbox = (float(x0), float(y0), float(x1), float(y1))
+                if _bbox_overlaps_any(bbox, table_bboxes):
                     continue
-                for line_text, fsize, _bold in dict_lines.get(bno, []):
+                lines = _match_dict_lines(bbox, dict_blocks, used_dict)
+                matched_page.append((bbox, str(raw_text), lines))
+                for line_text, fsize, _bold in lines:
                     if len(line_text) > 10:
-                        # Weight font size sample roughly by word count so dense body prose sets median
                         weight = max(1, min(20, len(line_text.split())))
                         all_span_sizes.extend([fsize] * weight)
+            page_matched_blocks.append(matched_page)
 
             # 3. Collect image bounding boxes on page
             img_boxes: list[tuple[float, float, float, float]] = []
@@ -534,22 +709,14 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
             page_num = page_idx + 1
             height = page_heights[page_idx]
             width = page_widths[page_idx]
-            blocks = raw_pages_blocks[page_idx]
-            dict_lines = page_dict_lines[page_idx]
             found_tables = page_tables[page_idx]
-            table_bboxes = [tb for tb, _ in found_tables]
 
-            kept_block_bboxes: list[tuple[float, float, float, float]] = []
-            page_extracted_parts: list[str] = []
-
-            for x0, y0, x1, y1, raw_text, bno, btype in blocks:
-                if btype != 0:
-                    continue
-                bbox = (float(x0), float(y0), float(x1), float(y1))
-                if _bbox_overlaps_any(bbox, table_bboxes):
-                    continue
-
-                # Check running header/footer exclusion
+            # Filter out running headers/footers first, then resolve column reading order
+            filtered_blocks: list[
+                tuple[tuple[float, float, float, float], str, list[tuple[str, float, bool]]]
+            ] = []
+            for bbox, raw_text, lines in page_matched_blocks[page_idx]:
+                x0, y0, x1, y1 = bbox
                 key = _normalize_header_footer_key(raw_text)
                 y_mid = (y0 + y1) / 2.0
                 if height > 0:
@@ -557,11 +724,17 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
                     in_bot = y_mid >= 0.92 * height or (y1 > 0.92 * height and y0 >= 0.88 * height)
                     if (in_top and key in drop_headers) or (in_bot and key in drop_footers):
                         continue
+                filtered_blocks.append((bbox, raw_text, lines))
 
-                kept_block_bboxes.append(bbox)
-                lines = dict_lines.get(bno, [])
+            ordered_blocks = order_blocks_reading_order(
+                filtered_blocks, width, height, body_median_size=body_median_size
+            )
+            kept_block_bboxes = [b[0] for b in ordered_blocks]
+            page_extracted_parts: list[str] = []
+
+            for _bbox, raw_text, lines in ordered_blocks:
                 if not lines:
-                    clean_block = _normalize_whitespace(raw_text)
+                    clean_block = _join_lines(raw_text.splitlines())
                     if clean_block:
                         page_extracted_parts.append(clean_block)
                         text_segments.append(
@@ -578,7 +751,7 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
                 for line_text, fsize, is_bold in lines:
                     if is_heading_line(line_text, fsize, is_bold, body_median_size):
                         if para_lines:
-                            para_text = " ".join(para_lines)
+                            para_text = _join_lines(para_lines)
                             page_extracted_parts.append(para_text)
                             text_segments.append(
                                 TextSegment(
@@ -592,10 +765,11 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
 
                         heading_piece = _normalize_whitespace(line_text)
                         if last_was_heading and text_segments and text_segments[-1].page_number == page_num:
-                            # Coalesce multi-line titles/headings on the same page into one section_header
                             current_section_header = f"{current_section_header} {heading_piece}".strip()
                             text_segments[-1].section_header = current_section_header
                             text_segments[-1].text = current_section_header
+                            if page_extracted_parts:
+                                page_extracted_parts[-1] = current_section_header
                         else:
                             current_section_header = heading_piece
                             text_segments.append(
@@ -605,13 +779,13 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
                                     text=current_section_header,
                                 )
                             )
-                        page_extracted_parts.append(heading_piece)
+                            page_extracted_parts.append(heading_piece)
                         last_was_heading = True
                     else:
                         para_lines.append(line_text)
 
                 if para_lines:
-                    para_text = " ".join(para_lines)
+                    para_text = _join_lines(para_lines)
                     page_extracted_parts.append(para_text)
                     text_segments.append(
                         TextSegment(

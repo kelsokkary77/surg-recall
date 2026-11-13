@@ -249,6 +249,63 @@ class TestPageReportFlags:
         assert "HAS_FIGURE" in p.flags
 
 
+class TestTwoColumnAndImageBlockOrdering:
+    def test_two_column_with_image_and_spanning_box_preserves_reading_order(self) -> None:
+        doc = pymupdf.open()
+        page = doc.new_page(width=595, height=842)
+        # Insert an image BEFORE text blocks (which used to shift dict block numbers!)
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 80, 40), False)
+        pix.set_rect(pix.irect, (20, 90, 180))
+        page.insert_image(pymupdf.Rect(450, 30, 540, 70), pixmap=pix)
+
+        # Full-width box above columns
+        page.insert_textbox(
+            pymupdf.Rect(50, 90, 545, 140),
+            "SPANNING_HEADER_BOX summarizing overall surgical guidance.",
+            fontsize=11,
+            fontname="helv",
+        )
+        # Left column paragraphs
+        page.insert_textbox(
+            pymupdf.Rect(50, 170, 270, 270),
+            "LEFT_COL_ONE begins the primary evaluation of acute surgical abdomen.",
+            fontsize=10,
+            fontname="helv",
+        )
+        page.insert_textbox(
+            pymupdf.Rect(50, 290, 270, 390),
+            "LEFT_COL_TWO completes the left column criteria before moving right.",
+            fontsize=10,
+            fontname="helv",
+        )
+        # Right column paragraphs at same y-coordinates
+        page.insert_textbox(
+            pymupdf.Rect(320, 170, 545, 270),
+            "RIGHT_COL_ONE continues immediately after the end of the left column.",
+            fontsize=10,
+            fontname="helv",
+        )
+        page.insert_textbox(
+            pymupdf.Rect(320, 290, 545, 390),
+            "RIGHT_COL_TWO finishes the page cleanly in proper reading order.",
+            fontsize=10,
+            fontname="helv",
+        )
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        _pc, pages_text, chunks, report = extract_pdf_document(pdf_bytes)
+        assert "POSSIBLE_TWO_COLUMN" in report.pages[0].flags
+        txt = pages_text[0][1]
+        pos_span = txt.index("SPANNING_HEADER_BOX")
+        pos_l1 = txt.index("LEFT_COL_ONE")
+        pos_l2 = txt.index("LEFT_COL_TWO")
+        pos_r1 = txt.index("RIGHT_COL_ONE")
+        pos_r2 = txt.index("RIGHT_COL_TWO")
+        assert pos_span < pos_l1 < pos_l2 < pos_r1 < pos_r2
+        assert "SPANNING_HEADER_BOX" in chunks[0].content
+
+
 class TestOpenAIEmbeddingIndexHandling:
     def test_handles_gemini_none_index_for_zero(self) -> None:
         class FakeItem:
