@@ -20,7 +20,13 @@ import pymupdf
 
 from backend.config import Settings, get_settings
 from backend.db import db_session, init_db
-from backend.ingest import EmbeddingClient, OpenAIEmbeddingClient, embed_in_batches
+from backend.ingest import (
+    EmbeddingClient,
+    OpenAIEmbeddingClient,
+    embed_chunks_gracefully,
+    embed_in_batches,
+    is_rate_limit_error,
+)
 from backend.models import (
     EmbedPendingResponse,
     GuidelineReport,
@@ -131,12 +137,6 @@ class _HtmlTableParser(HTMLParser):
     def handle_charref(self, name: str) -> None:
         if self._current_cell is not None:
             self._current_cell.append(f"&#{name};")
-
-
-def _is_rate_limit_error(exc: Exception) -> bool:
-    name = type(exc).__name__.lower()
-    msg = str(exc).lower()
-    return "ratelimit" in name or "resource_exhausted" in msg or "429" in msg or "quota" in msg
 
 
 def _strip_leading_emoji(text: str) -> str:
@@ -593,42 +593,6 @@ def _chunk_section(
     return chunks
 
 
-def _embed_chunks_gracefully(
-    texts: Sequence[str],
-    embedding_client: EmbeddingClient | None,
-    model: str,
-    batch_size: int = 64,
-) -> tuple[list[bytes | None], str | None]:
-    """Attempt batched embeddings; fall back to NULL blobs cleanly on missing client or quota limits."""
-    if not texts:
-        return [], None
-    if embedding_client is None:
-        return [None] * len(texts), (
-            "Embedding API key not configured; imported with NULL embeddings (BM25 search is active)."
-        )
-
-    blobs: list[bytes | None] = [None] * len(texts)
-    for start in range(0, len(texts), batch_size):
-        batch = list(texts[start : start + batch_size])
-        try:
-            vectors = embedding_client.embed(batch, model=model)
-        except Exception as exc:
-            if _is_rate_limit_error(exc):
-                return blobs, (
-                    "Embedding provider quota/rate limit reached; stored unembedded chunks with NULL "
-                    "vectors (BM25 search works immediately). Run 'Embed Pending' later once quota resets."
-                )
-            raise
-        if len(vectors) != len(batch):
-            raise RuntimeError(
-                f"Embedding provider returned {len(vectors)} vectors for batch of {len(batch)}."
-            )
-        for offset, vec in enumerate(vectors):
-            blobs[start + offset] = np.asarray(vec, dtype=np.float32).tobytes()
-
-    return blobs, None
-
-
 def _row_to_illness_script_item(row: sqlite3.Row) -> IllnessScriptItem:
     raw_prompts = json.loads(row["prompts_json"]) if row["prompts_json"] else []
     prompts = [IllnessScriptPrompt(**item) for item in raw_prompts]
@@ -743,7 +707,7 @@ def import_notion_illness_scripts(
     )
 
     if embed_chunks:
-        embeddings, warning = _embed_chunks_gracefully(
+        embeddings, warning = embed_chunks_gracefully(
             [c.content for c in draft_chunks],
             embedding_client=embedding_client,
             model=settings.embedding_model,
@@ -950,7 +914,7 @@ def embed_pending_chunks(
                 batch_size=batch_size,
             )
         except Exception as exc:
-            if _is_rate_limit_error(exc):
+            if is_rate_limit_error(exc):
                 warning = (
                     "Embedding quota/rate limit reached before finishing all pending chunks. "
                     f"Embedded {embedded_now} chunks; retry remaining chunks once quota resets."

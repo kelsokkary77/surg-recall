@@ -1187,6 +1187,49 @@ def embed_in_batches(
     return blobs
 
 
+def is_rate_limit_error(exc: Exception) -> bool:
+    """Return True when an embedding error reflects provider rate/quota exhaustion."""
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return "ratelimit" in name or "resource_exhausted" in msg or "429" in msg or "quota" in msg
+
+
+def embed_chunks_gracefully(
+    texts: Sequence[str],
+    embedding_client: EmbeddingClient | None,
+    model: str,
+    batch_size: int = 64,
+) -> tuple[list[bytes | None], str | None]:
+    """Embed texts in batches, falling back cleanly to NULL blobs on missing client or quota limits."""
+    if not texts:
+        return [], None
+    if embedding_client is None:
+        return [None] * len(texts), (
+            "Embedding API key not configured; stored with NULL embeddings (BM25 search is active)."
+        )
+
+    blobs: list[bytes | None] = [None] * len(texts)
+    for start in range(0, len(texts), batch_size):
+        batch = list(texts[start : start + batch_size])
+        try:
+            vectors = embedding_client.embed(batch, model=model)
+        except Exception as exc:
+            if is_rate_limit_error(exc):
+                return blobs, (
+                    "Embedding provider quota/rate limit reached; stored unembedded chunks with NULL "
+                    "vectors (BM25 search works immediately). Run 'Embed Pending' later once quota resets."
+                )
+            raise
+        if len(vectors) != len(batch):
+            raise RuntimeError(
+                f"Embedding provider returned {len(vectors)} vectors for batch of {len(batch)}."
+            )
+        for offset, vec in enumerate(vectors):
+            blobs[start + offset] = np.asarray(vec, dtype=np.float32).tobytes()
+
+    return blobs, None
+
+
 def ingest_guideline(
     conn: sqlite3.Connection,
     settings: Settings,
@@ -1195,13 +1238,13 @@ def ingest_guideline(
     title: str,
     specialty: str,
     year: int,
-    embedding_client: EmbeddingClient,
+    embedding_client: EmbeddingClient | None,
 ) -> tuple[str, int, int, GuidelineReport]:
     """Extract, chunk, embed, and store a guideline PDF in SQLite and disk."""
     guideline_id = str(uuid.uuid4())
     page_count, pages_text, draft_chunks, report = extract_pdf_document(pdf_bytes)
 
-    embedding_blobs = embed_in_batches(
+    embedding_blobs, _warning = embed_chunks_gracefully(
         [c.content for c in draft_chunks],
         embedding_client=embedding_client,
         model=settings.embedding_model,
@@ -1282,9 +1325,9 @@ def add_manual_note(
     page_number: int,
     text: str,
     embedding_model: str,
-    embedding_client: EmbeddingClient,
+    embedding_client: EmbeddingClient | None,
 ) -> ChunkOut:
-    """Create, embed, and index a manual_note chunk for a guideline page."""
+    """Create, embed (or defer cleanly on quota), and index a manual_note chunk for a guideline page."""
     clean_text = text.strip()
     if not clean_text:
         raise ValueError("Note text cannot be empty.")
@@ -1309,12 +1352,12 @@ def add_manual_note(
     ).fetchone()
     section_header = str(sec_row["section_header"]) if sec_row else "Manual Note"
 
-    emb_blob = embed_in_batches(
+    emb_blob = embed_chunks_gracefully(
         [clean_text],
         embedding_client=embedding_client,
         model=embedding_model,
         batch_size=64,
-    )[0]
+    )[0][0]
 
     chunk_id = str(uuid.uuid4())
     conn.execute(

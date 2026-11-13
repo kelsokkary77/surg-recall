@@ -217,7 +217,9 @@ export function LibraryTab() {
       yearEditedRef.current = false;
       if (fileInputRef.current) fileInputRef.current.value = "";
       setUploadSuccess(
-        `Indexed "${created.title}" (${created.page_count} pages, ${created.chunk_count} chunks).`
+        (created.pending_embedding_count ?? 0) > 0
+          ? `Indexed "${created.title}" (${created.page_count} pages, ${created.chunk_count} chunks; ${created.pending_embedding_count} pending vectors — BM25 search active).`
+          : `Indexed "${created.title}" (${created.page_count} pages, ${created.chunk_count} chunks).`
       );
       await loadGuidelines();
     } catch (err) {

@@ -290,6 +290,12 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
                     embedding_client=embedding_client,
                 )
                 row = conn.execute("SELECT * FROM guidelines WHERE id = ?", (guideline_id,)).fetchone()
+                pending_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM chunks WHERE guideline_id = ? AND embedding IS NULL",
+                        (guideline_id,),
+                    ).fetchone()[0]
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except pymupdf.FileDataError as exc:
@@ -302,7 +308,11 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
 
         vector_cache.invalidate()
         assert row is not None
-        return _row_to_guideline_summary(row, settings.embedding_model)
+        return _row_to_guideline_summary(
+            row,
+            settings.embedding_model,
+            pending_embedding_count=pending_count,
+        )
 
     @api.post("/guidelines/embed-pending", response_model=EmbedPendingResponse)
     def embed_pending(

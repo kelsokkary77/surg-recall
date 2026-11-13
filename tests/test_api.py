@@ -312,3 +312,44 @@ class TestApiAuthAndLifecycle:
             json={"year": 2020},
         )
         assert missing.status_code == 404
+
+    def test_upload_survives_embedding_quota_and_backfills_pending_vectors(self, test_env) -> None:
+        client, _settings, app = test_env
+        headers = {"X-App-Token": "super-secret-token"}
+
+        class QuotaExceededEmbedder:
+            def embed(self, texts: Sequence[str], model: str) -> list[list[float]]:
+                raise RuntimeError("Error code: 429 - RESOURCE_EXHAUSTED quota exceeded")
+
+        app.dependency_overrides[get_embedding_client] = lambda: QuotaExceededEmbedder()
+        app.dependency_overrides[get_optional_embedding_client] = lambda: QuotaExceededEmbedder()
+
+        pdf_bytes = _make_sample_pdf(
+            "Emergency laparotomy enhanced recovery protocol covers preoperative sepsis resuscitation and early feeding."
+        )
+        upload_res = client.post(
+            "/api/guidelines/upload",
+            headers=headers,
+            files={"file": ("eras_laparotomy.pdf", pdf_bytes, "application/pdf")},
+            data={"title": "ERAS Emergency Laparotomy", "specialty": "General Surgery", "year": "2021"},
+        )
+        assert upload_res.status_code == 201, upload_res.text
+        created = upload_res.json()
+        assert created["chunk_count"] >= 1
+        assert created["pending_embedding_count"] == created["chunk_count"]
+
+        search_res = client.get("/api/search", headers=headers, params={"q": "emergency laparotomy sepsis"})
+        assert search_res.status_code == 200
+        sdata = search_res.json()
+        assert len(sdata["bm25_hits"]) >= 1
+        assert sdata["vector_hits"] == []
+
+        # Once quota resets, backfill pending vectors cleanly
+        good_embedder = DeterministicFakeEmbeddings()
+        app.dependency_overrides[get_embedding_client] = lambda: good_embedder
+        app.dependency_overrides[get_optional_embedding_client] = lambda: good_embedder
+
+        backfill = client.post("/api/guidelines/embed-pending", headers=headers)
+        assert backfill.status_code == 200, backfill.text
+        assert backfill.json()["embedded_now"] == created["chunk_count"]
+        assert backfill.json()["remaining_pending"] == 0
