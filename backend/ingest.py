@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import statistics
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -43,9 +44,47 @@ class OpenAIEmbeddingClient:
     def embed(self, texts: Sequence[str], model: str) -> list[list[float]]:
         if not texts:
             return []
-        response = self._client.embeddings.create(model=model, input=list(texts))
-        ordered = sorted(response.data, key=lambda item: item.index)
+        return self._embed_with_retry(list(texts), model=model)
+
+    def _embed_single_call(self, texts: list[str], model: str) -> list[list[float]]:
+        response = self._client.embeddings.create(model=model, input=texts)
+        items = list(response.data)
+        none_count = sum(1 for item in items if item.index is None)
+        if none_count == 0:
+            ordered = sorted(items, key=lambda item: int(item.index))  # type: ignore[arg-type]
+        elif none_count == 1:
+            # Google Gemini's OpenAI-compatible API omits index=0 (returned as None)
+            ordered = sorted(items, key=lambda item: 0 if item.index is None else int(item.index))
+        else:
+            ordered = items
         return [list(item.embedding) for item in ordered]
+
+    def _embed_with_retry(
+        self,
+        texts: list[str],
+        model: str,
+        max_retries: int = 4,
+    ) -> list[list[float]]:
+        from openai import RateLimitError
+
+        for attempt in range(max_retries + 1):
+            try:
+                return self._embed_single_call(texts, model=model)
+            except RateLimitError as exc:
+                if attempt >= max_retries:
+                    raise
+                msg = str(exc)
+                match = re.search(r"retry in (\d+(?:\.\d+)?)s", msg, re.IGNORECASE)
+                delay = (float(match.group(1)) + 1.5) if match else (15.0 * (attempt + 1))
+                time.sleep(min(65.0, max(1.0, delay)))
+                # If a large batch hits a per-minute token ceiling, split it into smaller sub-batches
+                if len(texts) > 16 and ("tokens" in msg.lower() or "30000" in msg or "rate" in msg.lower()):
+                    mid = len(texts) // 2
+                    sub_retries = max(2, max_retries - attempt)
+                    left = self._embed_with_retry(texts[:mid], model=model, max_retries=sub_retries)
+                    right = self._embed_with_retry(texts[mid:], model=model, max_retries=sub_retries)
+                    return left + right
+        return []
 
 
 @dataclass
@@ -489,6 +528,7 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
         table_chunks: list[DraftChunk] = []
         pages_text: list[tuple[int, str]] = []
         page_reports: list[PageReport] = []
+        last_was_heading = False
 
         for page_idx in range(page_count):
             page_num = page_idx + 1
@@ -531,6 +571,7 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
                                 text=clean_block,
                             )
                         )
+                        last_was_heading = False
                     continue
 
                 para_lines: list[str] = []
@@ -547,15 +588,25 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
                                 )
                             )
                             para_lines = []
-                        current_section_header = _normalize_whitespace(line_text)
-                        page_extracted_parts.append(current_section_header)
-                        text_segments.append(
-                            TextSegment(
-                                page_number=page_num,
-                                section_header=current_section_header,
-                                text=current_section_header,
+                            last_was_heading = False
+
+                        heading_piece = _normalize_whitespace(line_text)
+                        if last_was_heading and text_segments and text_segments[-1].page_number == page_num:
+                            # Coalesce multi-line titles/headings on the same page into one section_header
+                            current_section_header = f"{current_section_header} {heading_piece}".strip()
+                            text_segments[-1].section_header = current_section_header
+                            text_segments[-1].text = current_section_header
+                        else:
+                            current_section_header = heading_piece
+                            text_segments.append(
+                                TextSegment(
+                                    page_number=page_num,
+                                    section_header=current_section_header,
+                                    text=current_section_header,
+                                )
                             )
-                        )
+                        page_extracted_parts.append(heading_piece)
+                        last_was_heading = True
                     else:
                         para_lines.append(line_text)
 
@@ -569,6 +620,7 @@ def extract_pdf_document(pdf_bytes: bytes) -> tuple[int, list[tuple[int, str]], 
                             text=para_text,
                         )
                     )
+                    last_was_heading = False
 
             # Store tables on this page as unsplit standalone chunks
             for _tb, md_table in found_tables:

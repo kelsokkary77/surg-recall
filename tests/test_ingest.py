@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pymupdf
 
-from backend.ingest import TextSegment, chunk_text_segments, extract_pdf_document
+from backend.ingest import OpenAIEmbeddingClient, TextSegment, chunk_text_segments, extract_pdf_document
 
 
 def _build_heading_and_footer_pdf() -> bytes:
@@ -247,3 +247,64 @@ class TestPageReportFlags:
         assert p.char_count < 200
         assert "LOW_TEXT" in p.flags
         assert "HAS_FIGURE" in p.flags
+
+
+class TestOpenAIEmbeddingIndexHandling:
+    def test_handles_gemini_none_index_for_zero(self) -> None:
+        class FakeItem:
+            def __init__(self, index, embedding):
+                self.index = index
+                self.embedding = embedding
+
+        class FakeResponse:
+            data = [FakeItem(1, [2.0]), FakeItem(None, [1.0]), FakeItem(2, [3.0])]
+
+        class FakeEmbeddingsAPI:
+            def create(self, model, input):
+                return FakeResponse()
+
+        class FakeOpenAI:
+            embeddings = FakeEmbeddingsAPI()
+
+        client = OpenAIEmbeddingClient.__new__(OpenAIEmbeddingClient)
+        client._client = FakeOpenAI()
+        out = client.embed(["a", "b", "c"], model="gemini-embedding-001")
+        assert out == [[1.0], [2.0], [3.0]]
+
+    def test_retries_and_splits_on_rate_limit(self, monkeypatch) -> None:
+        import httpx
+        from openai import RateLimitError
+
+        calls: list[int] = []
+
+        class FakeItem:
+            def __init__(self, index, embedding):
+                self.index = index
+                self.embedding = embedding
+
+        class FakeResponse:
+            def __init__(self, n: int):
+                self.data = [FakeItem(i, [float(i)]) for i in range(n)]
+
+        class FakeEmbeddingsAPI:
+            def create(self, model, input):
+                calls.append(len(input))
+                if len(calls) == 1:
+                    req = httpx.Request("POST", "https://example.com/embeddings")
+                    resp = httpx.Response(429, request=req)
+                    raise RateLimitError(
+                        "Quota exceeded for tokens per minute. Please retry in 0.1s.",
+                        response=resp,
+                        body=None,
+                    )
+                return FakeResponse(len(input))
+
+        class FakeOpenAI:
+            embeddings = FakeEmbeddingsAPI()
+
+        monkeypatch.setattr("backend.ingest.time.sleep", lambda _sec: None)
+        client = OpenAIEmbeddingClient.__new__(OpenAIEmbeddingClient)
+        client._client = FakeOpenAI()
+        out = client.embed([f"t{i}" for i in range(32)], model="gemini-embedding-001")
+        assert len(out) == 32
+        assert calls == [32, 16, 16]

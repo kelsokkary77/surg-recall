@@ -452,7 +452,7 @@ export function LibraryTab() {
             {uploading ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                Extracting &amp; Embedding...
+                Extracting &amp; Embedding (may pause briefly for API rate limits)...
               </>
             ) : (
               "Ingest Guideline PDF"

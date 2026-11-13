@@ -193,6 +193,11 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except pymupdf.FileDataError as exc:
             raise HTTPException(status_code=400, detail=f"Invalid PDF file: {exc}") from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Ingestion failed: {type(exc).__name__}: {exc}",
+            ) from exc
 
         vector_cache.invalidate()
         assert row is not None
@@ -346,6 +351,11 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Failed to embed manual note: {type(exc).__name__}: {exc}",
+            ) from exc
 
         vector_cache.invalidate()
         return ManualNoteResponse(chunk=chunk, embedding_model=settings.embedding_model)
@@ -366,15 +376,21 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="EMBEDDING_API_KEY (or LLM_API_KEY) is not configured; cannot embed search query for vector search.",
                 )
-            return hybrid_search(
-                conn=conn,
-                index_cache=vector_cache,
-                query=q,
-                settings=settings,
-                embedding_client=embedding_client,
-                specialty=specialty,
-                top_k=top_k,
-            )
+            try:
+                return hybrid_search(
+                    conn=conn,
+                    index_cache=vector_cache,
+                    query=q,
+                    settings=settings,
+                    embedding_client=embedding_client,
+                    specialty=specialty,
+                    top_k=top_k,
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Search failed: {type(exc).__name__}: {exc}",
+                ) from exc
 
     app.include_router(api)
 

@@ -97,5 +97,18 @@ set +a
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"
 
+# Stop any previous SurgRecall uvicorn instance listening on PORT so restarts work cleanly
+if command -v lsof >/dev/null 2>&1; then
+  OLD_PIDS="$(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
+  for pid in $OLD_PIDS; do
+    CMD_LINE="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+    if [[ "$CMD_LINE" == *"uvicorn"* && "$CMD_LINE" == *"backend.main:app"* ]]; then
+      echo "Stopping previous SurgRecall process (PID $pid) on port $PORT..."
+      kill "$pid" 2>/dev/null || true
+      sleep 1
+    fi
+  done
+fi
+
 echo "Starting SurgRecall on http://${HOST}:${PORT}"
 exec .venv/bin/uvicorn backend.main:app --host "$HOST" --port "$PORT"
