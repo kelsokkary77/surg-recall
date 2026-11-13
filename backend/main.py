@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import sqlite3
@@ -19,6 +20,7 @@ from backend.ingest import EmbeddingClient, OpenAIEmbeddingClient, add_manual_no
 from backend.models import (
     ChunkOut,
     GuidelineListResponse,
+    GuidelineMetadataUpdate,
     GuidelineReport,
     GuidelineSummary,
     HealthResponse,
@@ -176,6 +178,16 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
         if not pdf_bytes:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
+        upload_sha = hashlib.sha256(pdf_bytes).hexdigest()
+        with db_session(settings.db_path) as conn:
+            for existing_row in conn.execute("SELECT id, title FROM guidelines").fetchall():
+                existing_pdf = settings.pdfs_dir / f"{existing_row['id']}.pdf"
+                if existing_pdf.exists() and hashlib.sha256(existing_pdf.read_bytes()).hexdigest() == upload_sha:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f'This PDF is already uploaded as "{existing_row["title"]}".',
+                    )
+
         try:
             with db_session(settings.db_path) as conn:
                 guideline_id, _pages, _chunks, _report = ingest_guideline(
@@ -198,6 +210,44 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Ingestion failed: {type(exc).__name__}: {exc}",
             ) from exc
+
+        vector_cache.invalidate()
+        assert row is not None
+        return _row_to_guideline_summary(row, settings.embedding_model)
+
+    @api.patch("/guidelines/{guideline_id}", response_model=GuidelineSummary)
+    def update_guideline_metadata(
+        guideline_id: str,
+        payload: GuidelineMetadataUpdate,
+        settings: Settings = Depends(get_app_settings),
+        vector_cache: VectorIndexCache = Depends(get_vector_cache),
+    ) -> GuidelineSummary:
+        updates: list[str] = []
+        values: list[Any] = []
+        if payload.title is not None:
+            clean_title = payload.title.strip()
+            if not clean_title:
+                raise HTTPException(status_code=400, detail="Title cannot be empty.")
+            updates.append("title = ?")
+            values.append(clean_title)
+        if payload.specialty is not None:
+            clean_specialty = payload.specialty.strip()
+            if not clean_specialty:
+                raise HTTPException(status_code=400, detail="Specialty cannot be empty.")
+            updates.append("specialty = ?")
+            values.append(clean_specialty)
+        if payload.year is not None:
+            updates.append("year = ?")
+            values.append(payload.year)
+
+        with db_session(settings.db_path) as conn:
+            existing = conn.execute("SELECT * FROM guidelines WHERE id = ?", (guideline_id,)).fetchone()
+            if existing is None:
+                raise HTTPException(status_code=404, detail="Guideline not found.")
+            if updates:
+                values.append(guideline_id)
+                conn.execute(f"UPDATE guidelines SET {', '.join(updates)} WHERE id = ?", values)
+            row = conn.execute("SELECT * FROM guidelines WHERE id = ?", (guideline_id,)).fetchone()
 
         vector_cache.invalidate()
         assert row is not None

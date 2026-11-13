@@ -5,12 +5,33 @@ import {
   Eye,
   FileUp,
   Loader2,
+  Pencil,
   Search,
   Trash2
 } from "lucide-react";
-import { deleteGuideline, fetchGuidelines, searchGuidelines, uploadGuideline } from "../api";
+import {
+  deleteGuideline,
+  fetchGuidelines,
+  searchGuidelines,
+  updateGuidelineMetadata,
+  uploadGuideline
+} from "../api";
 import type { GuidelineSummary, SearchHit, SearchResponse } from "../types";
 import { PageInspector } from "./PageInspector";
+
+function inferMetadataFromFilename(filename: string): { title: string; year: string | null } {
+  const cleanTitle = filename
+    .replace(/\.pdf$/i, "")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const maxPlausibleYear = new Date().getFullYear() + 1;
+  const yearMatches = Array.from(filename.matchAll(/(?:^|[^\d])(19[5-9]\d|20\d{2})(?=[^\d]|$)/g))
+    .map((m) => Number.parseInt(m[1], 10))
+    .filter((y) => y >= 1950 && y <= maxPlausibleYear);
+  const inferredYear = yearMatches.length > 0 ? String(yearMatches[yearMatches.length - 1]) : null;
+  return { title: cleanTitle, year: inferredYear };
+}
 
 const SPECIALTY_PRESETS = [
   "General Surgery",
@@ -40,6 +61,15 @@ export function LibraryTab() {
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const titleEditedRef = useRef(false);
+  const yearEditedRef = useRef(false);
+
+  // Edit metadata state
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editSpecialty, setEditSpecialty] = useState("");
+  const [editYear, setEditYear] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
 
   // Delete confirm state
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -82,11 +112,27 @@ export function LibraryTab() {
   function handlePickedFile(file: File | undefined) {
     if (!file) return;
     setSelectedFile(file);
-    setUploadError(null);
     setUploadSuccess(null);
-    if (!title.trim()) {
-      const base = file.name.replace(/\.pdf$/i, "").replace(/[_-]+/g, " ").trim();
-      setTitle(base);
+
+    const existingSameName = guidelines.find((g) => g.filename === file.name);
+    if (existingSameName) {
+      setUploadError(
+        `Already in your library as "${existingSameName.title}" (${existingSameName.year}).`
+      );
+    } else {
+      setUploadError(null);
+    }
+
+    const inferred = inferMetadataFromFilename(file.name);
+    if (!titleEditedRef.current || !title.trim()) {
+      setTitle(inferred.title);
+      titleEditedRef.current = false;
+    }
+    if (inferred.year && (!yearEditedRef.current || year === String(new Date().getFullYear()))) {
+      setYear(inferred.year);
+      yearEditedRef.current = false;
+    } else if (!inferred.year && !yearEditedRef.current) {
+      setYear(String(new Date().getFullYear()));
     }
   }
 
@@ -126,6 +172,9 @@ export function LibraryTab() {
       });
       setSelectedFile(null);
       setTitle("");
+      setYear(String(new Date().getFullYear()));
+      titleEditedRef.current = false;
+      yearEditedRef.current = false;
       if (fileInputRef.current) fileInputRef.current.value = "";
       setUploadSuccess(
         `Indexed "${created.title}" (${created.page_count} pages, ${created.chunk_count} chunks).`
@@ -135,6 +184,44 @@ export function LibraryTab() {
       setUploadError(err instanceof Error ? err.message : "Upload failed.");
     } finally {
       setUploading(false);
+    }
+  }
+
+  function startEdit(g: GuidelineSummary) {
+    setEditingId(g.id);
+    setEditTitle(g.title);
+    setEditSpecialty(g.specialty);
+    setEditYear(String(g.year));
+    setListError(null);
+  }
+
+  async function handleSaveEdit(e: FormEvent, id: string) {
+    e.preventDefault();
+    const cleanTitle = editTitle.trim();
+    const cleanSpecialty = editSpecialty.trim() || "General Surgery";
+    const parsedYear = Number.parseInt(editYear, 10);
+    if (!cleanTitle) {
+      setListError("Guideline title cannot be empty.");
+      return;
+    }
+    if (Number.isNaN(parsedYear) || parsedYear < 1950 || parsedYear > 2100) {
+      setListError("Enter a valid publication year (1950-2100).");
+      return;
+    }
+    setSavingEdit(true);
+    setListError(null);
+    try {
+      await updateGuidelineMetadata(id, {
+        title: cleanTitle,
+        specialty: cleanSpecialty,
+        year: parsedYear
+      });
+      setEditingId(null);
+      await loadGuidelines();
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : "Failed to update guideline metadata.");
+    } finally {
+      setSavingEdit(false);
     }
   }
 
@@ -392,7 +479,10 @@ export function LibraryTab() {
                 id="g-title"
                 type="text"
                 value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                onChange={(e) => {
+                  titleEditedRef.current = Boolean(e.target.value.trim());
+                  setTitle(e.target.value);
+                }}
                 placeholder="e.g. Tokyo Guidelines 2018"
                 className="w-full h-11 px-3 rounded-xl bg-bg border border-borderSubtle text-sm text-slate-100 focus:outline-none focus:border-sky-400"
               />
@@ -427,7 +517,10 @@ export function LibraryTab() {
                 min={1950}
                 max={2100}
                 value={year}
-                onChange={(e) => setYear(e.target.value)}
+                onChange={(e) => {
+                  yearEditedRef.current = Boolean(e.target.value.trim());
+                  setYear(e.target.value);
+                }}
                 className="w-full h-11 px-3 rounded-xl bg-bg border border-borderSubtle text-sm text-slate-100 focus:outline-none focus:border-sky-400"
               />
             </div>
@@ -493,11 +586,58 @@ export function LibraryTab() {
                 className="bg-surface border border-borderSubtle rounded-2xl p-4 space-y-3"
               >
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <h3 className="text-base font-bold text-white leading-snug">{g.title}</h3>
-                    <p className="text-xs text-slate-400 mt-0.5">
-                      {g.specialty} • {g.year} • {g.filename}
-                    </p>
+                  <div className="min-w-0 flex-1">
+                    {editingId === g.id ? (
+                      <form onSubmit={(e) => void handleSaveEdit(e, g.id)} className="space-y-2">
+                        <input
+                          type="text"
+                          value={editTitle}
+                          onChange={(e) => setEditTitle(e.target.value)}
+                          aria-label="Edit guideline title"
+                          className="w-full h-10 px-3 rounded-xl bg-bg border border-borderSubtle text-sm text-white focus:outline-none focus:border-sky-400"
+                        />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            list="specialty-presets"
+                            value={editSpecialty}
+                            onChange={(e) => setEditSpecialty(e.target.value)}
+                            aria-label="Edit guideline specialty"
+                            className="flex-1 min-w-[140px] h-10 px-3 rounded-xl bg-bg border border-borderSubtle text-xs text-slate-100 focus:outline-none focus:border-sky-400"
+                          />
+                          <input
+                            type="number"
+                            min={1950}
+                            max={2100}
+                            value={editYear}
+                            onChange={(e) => setEditYear(e.target.value)}
+                            aria-label="Edit guideline year"
+                            className="w-24 h-10 px-3 rounded-xl bg-bg border border-borderSubtle text-xs text-slate-100 focus:outline-none focus:border-sky-400"
+                          />
+                          <button
+                            type="submit"
+                            disabled={savingEdit}
+                            className="h-10 px-3.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold"
+                          >
+                            {savingEdit ? "Saving..." : "Save"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingId(null)}
+                            className="h-10 px-3 rounded-xl bg-bg border border-borderSubtle text-slate-300 text-xs"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <>
+                        <h3 className="text-base font-bold text-white leading-snug">{g.title}</h3>
+                        <p className="text-xs text-slate-400 mt-0.5">
+                          {g.specialty} • {g.year} • {g.filename}
+                        </p>
+                      </>
+                    )}
                   </div>
 
                   {g.re_index_needed && (
@@ -528,15 +668,28 @@ export function LibraryTab() {
                   </span>
                 </div>
 
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setInspectGuideline(g)}
-                    className="h-11 px-4 rounded-xl bg-surfaceElevated hover:bg-slate-700/70 border border-borderSubtle text-sky-300 font-semibold text-sm flex items-center gap-2"
-                  >
-                    <Eye className="w-4 h-4" />
-                    Inspect Pages &amp; Notes
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setInspectGuideline(g)}
+                      className="h-11 px-4 rounded-xl bg-surfaceElevated hover:bg-slate-700/70 border border-borderSubtle text-sky-300 font-semibold text-sm flex items-center gap-2"
+                    >
+                      <Eye className="w-4 h-4" />
+                      Inspect Pages &amp; Notes
+                    </button>
+                    {editingId !== g.id && (
+                      <button
+                        type="button"
+                        onClick={() => startEdit(g)}
+                        aria-label={`Edit metadata for ${g.title}`}
+                        className="h-11 px-3.5 rounded-xl bg-bg hover:bg-surfaceElevated border border-borderSubtle text-slate-300 text-sm flex items-center gap-1.5"
+                      >
+                        <Pencil className="w-4 h-4" />
+                        Edit
+                      </button>
+                    )}
+                  </div>
 
                   {confirmDeleteId === g.id ? (
                     <div className="flex items-center gap-2">

@@ -141,3 +141,11 @@ class HealthResponse(BaseModel):
     guideline_count: int
     chunk_count: int
     re_index_needed_count: int
+
+
+class GuidelineMetadataUpdate(BaseModel):
+    """Editable metadata fields for an already-ingested guideline."""
+
+    title: Optional[str] = Field(default=None, min_length=1, max_length=300)
+    specialty: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    year: Optional[int] = Field(default=None, ge=1950, le=2100)

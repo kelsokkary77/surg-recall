@@ -110,6 +110,18 @@ export async function uploadGuideline(params: {
   return (await res.json()) as GuidelineSummary;
 }
 
+export async function updateGuidelineMetadata(
+  id: string,
+  payload: { title?: string; specialty?: string; year?: number }
+): Promise<GuidelineSummary> {
+  const res = await apiFetch(`/api/guidelines/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  return (await res.json()) as GuidelineSummary;
+}
+
 export async function deleteGuideline(id: string): Promise<void> {
   await apiFetch(`/api/guidelines/${encodeURIComponent(id)}`, {
     method: "DELETE"

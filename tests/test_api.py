@@ -230,3 +230,85 @@ class TestApiAuthAndLifecycle:
         )
         assert split.effective_embedding_base_url == "https://generativelanguage.googleapis.com/v1beta/openai/"
         assert split.effective_embedding_api_key == "gem-key"
+
+    def test_blocks_duplicate_pdf_upload_with_409(self, test_env) -> None:
+        client, _settings, _app = test_env
+        headers = {"X-App-Token": "super-secret-token"}
+
+        pdf_bytes = _make_sample_pdf("Groin hernia repair guidelines recommend mesh repair for symptomatic patients.")
+        first = client.post(
+            "/api/guidelines/upload",
+            headers=headers,
+            files={"file": ("hernia_v1.pdf", pdf_bytes, "application/pdf")},
+            data={"title": "HerniaSurge 2023", "specialty": "Hernia", "year": "2023"},
+        )
+        assert first.status_code == 201, first.text
+
+        duplicate = client.post(
+            "/api/guidelines/upload",
+            headers=headers,
+            files={"file": ("renamed_copy.pdf", pdf_bytes, "application/pdf")},
+            data={"title": "Another Title", "specialty": "General", "year": "2026"},
+        )
+        assert duplicate.status_code == 409, duplicate.text
+        assert "already uploaded" in duplicate.json()["detail"].lower()
+        assert "HerniaSurge 2023" in duplicate.json()["detail"]
+
+    def test_updates_guideline_metadata_via_patch(self, test_env) -> None:
+        client, _settings, _app = test_env
+        headers = {"X-App-Token": "super-secret-token"}
+
+        pdf_bytes = _make_sample_pdf("Acute cholecystitis management involves early laparoscopic cholecystectomy.")
+        upload_res = client.post(
+            "/api/guidelines/upload",
+            headers=headers,
+            files={"file": ("tg18.pdf", pdf_bytes, "application/pdf")},
+            data={"title": "Wrong Title", "specialty": "General", "year": "2026"},
+        )
+        assert upload_res.status_code == 201, upload_res.text
+        gid = upload_res.json()["id"]
+
+        patch_res = client.patch(
+            f"/api/guidelines/{gid}",
+            headers=headers,
+            json={"title": "Tokyo Guidelines 2018", "specialty": "Biliary", "year": 2018},
+        )
+        assert patch_res.status_code == 200, patch_res.text
+        updated = patch_res.json()
+        assert updated["title"] == "Tokyo Guidelines 2018"
+        assert updated["specialty"] == "Biliary"
+        assert updated["year"] == 2018
+
+        list_res = client.get("/api/guidelines", headers=headers)
+        assert list_res.status_code == 200
+        items = list_res.json()["guidelines"]
+        assert len(items) == 1
+        assert items[0]["title"] == "Tokyo Guidelines 2018"
+        assert items[0]["specialty"] == "Biliary"
+        assert items[0]["year"] == 2018
+
+        search_res = client.get(
+            "/api/search",
+            headers=headers,
+            params={"q": "cholecystitis", "specialty": "Biliary"},
+        )
+        assert search_res.status_code == 200
+        fused = search_res.json()["fused_hits"]
+        assert len(fused) >= 1
+        assert fused[0]["guideline_title"] == "Tokyo Guidelines 2018"
+        assert fused[0]["specialty"] == "Biliary"
+        assert fused[0]["year"] == 2018
+
+        empty_title = client.patch(
+            f"/api/guidelines/{gid}",
+            headers=headers,
+            json={"title": "   "},
+        )
+        assert empty_title.status_code == 400
+
+        missing = client.patch(
+            "/api/guidelines/nonexistent-id",
+            headers=headers,
+            json={"year": 2020},
+        )
+        assert missing.status_code == 404
