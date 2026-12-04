@@ -64,11 +64,20 @@ def _fold_letter_hyphens(normalized_text: str) -> str:
     return re.sub(r"(?<=[a-z])\s*-\s*(?=[a-z])", "", normalized_text)
 
 
-def is_excerpt_in_chunk(excerpt: str, chunk_content: str) -> bool:
-    """Return True iff normalized excerpt is a substring of normalized chunk content."""
+def is_excerpt_in_chunk(
+    excerpt: str,
+    chunk_content: str,
+    *,
+    min_words: int = 5,
+    min_chars: int = 20,
+) -> bool:
+    """Return True iff normalized excerpt meets minimum length and appears in chunk content."""
     norm_excerpt = normalize_for_verification(excerpt)
     norm_chunk = normalize_for_verification(chunk_content)
     if not norm_excerpt or not norm_chunk:
+        return False
+    meaningful_words = [w for w in norm_excerpt.split() if any(ch.isalnum() for ch in w)]
+    if len(meaningful_words) < min_words or len(norm_excerpt) < min_chars:
         return False
     if norm_excerpt in norm_chunk:
         return True
@@ -187,13 +196,13 @@ def verify_consult_output(
 ) -> VerifiedConsultResult:
     """Verify citations and evidence IDs against DB provenance for retrieved chunks."""
     citations_returned = len(raw_output.citations)
-    verified_citations, db_chunks = verify_citations_against_chunks(
+    verified_citations, _db_chunks = verify_citations_against_chunks(
         conn=conn,
         raw_citations=raw_output.citations,
         allowed_chunk_ids=retrieved_chunk_ids,
     )
 
-    valid_chunk_ids = set(db_chunks.keys())
+    valid_chunk_ids = {c.chunk_id for c in verified_citations}
     items_ungrounded = 0
 
     verified_diff: list[VerifiedDifferentialItem] = []

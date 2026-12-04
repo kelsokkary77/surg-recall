@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import sqlite3
 from typing import Any, Optional, Sequence
@@ -121,7 +122,7 @@ STRICT GUIDELINE-ONLY RULES (NO EXCEPTIONS):
 1. Include ONLY clinical checks, labs, imaging, prophylaxis, complications, thresholds, and triggers that are EXPLICITLY supported by the provided <chunk id="..."> passages.
 2. NEVER invent or pad with generic hospital/textbook routines (such as routine pre-op CBC/coags/ECG/CXR, NPO fasting times, VTE prophylaxis, or generic POD care) if they do NOT appear in the provided chunks.
 3. Every item you include MUST list evidence_chunk_ids referencing exact id attributes from the provided <chunk> passages, AND you must include at least one verbatim citation {{chunk_id, exact_excerpt}} copied directly from that chunk body (8 to 60 words).
-4. If important {phase_label} domains for {case_title} are NOT covered in the provided chunks, do NOT guess them—list what is missing concisely in "missing_guidelines_note" so the surgeon knows what guideline PDF or Notion note to upload.
+4. Do NOT report routine hospital order-set or ward-nursing boilerplate (such as routine CBC/coags/chemistry/type-and-screen/ECG/CXR, NPO fasting hours, generic VTE prophylaxis, or routine vital-sign frequency) as missing in "missing_guidelines_note". Set "missing_guidelines_note" to null unless a major procedure-specific clinical domain for {case_title} (e.g., disease-specific imaging/grading, antibiotic regimen, operative trigger, or specific complication workup) is absent from the chunks.
 5. If the retrieved chunks do NOT cover {phase_label} care for {case_title} meaningfully at all, set "insufficient_evidence": true, return "sections": [], and explain what is missing in "evidence_gap_note".
 6. Keep items concise and actionable for a mobile phone screen at the bedside:
    - "title": crisp check or complication name (3-9 words)
@@ -197,26 +198,39 @@ def _row_to_surgical_case(row: sqlite3.Row) -> SurgicalCaseOut:
         is_custom=bool(row["is_custom"]),
         has_preop_cache=bool(row["has_preop_cache"]),
         has_postop_cache=bool(row["has_postop_cache"]),
+        preop_cache_stale=bool(row["preop_cache_stale"]),
+        postop_cache_stale=bool(row["postop_cache_stale"]),
         created_at=str(row["created_at"]),
     )
 
 
-def list_surgical_cases(conn: sqlite3.Connection) -> SurgicalCaseListResponse:
+def list_surgical_cases(
+    conn: sqlite3.Connection,
+    settings: Optional[Settings] = None,
+) -> SurgicalCaseListResponse:
     """Return active surgical procedures ordered by default catalog order and name."""
     ensure_default_surgical_cases(conn)
-    fp = _library_fingerprint(conn)
+    fp = _library_fingerprint(conn, settings=settings)
     rows = conn.execute(
         """
         SELECT
             sc.*,
             EXISTS(
                 SELECT 1 FROM case_checklists cc
-                WHERE cc.case_id = sc.id AND cc.phase = 'preop' AND cc.library_fingerprint = ?
+                WHERE cc.case_id = sc.id AND cc.phase = 'preop'
             ) AS has_preop_cache,
             EXISTS(
                 SELECT 1 FROM case_checklists cc
-                WHERE cc.case_id = sc.id AND cc.phase = 'postop' AND cc.library_fingerprint = ?
-            ) AS has_postop_cache
+                WHERE cc.case_id = sc.id AND cc.phase = 'postop'
+            ) AS has_postop_cache,
+            EXISTS(
+                SELECT 1 FROM case_checklists cc
+                WHERE cc.case_id = sc.id AND cc.phase = 'preop' AND cc.library_fingerprint != ?
+            ) AS preop_cache_stale,
+            EXISTS(
+                SELECT 1 FROM case_checklists cc
+                WHERE cc.case_id = sc.id AND cc.phase = 'postop' AND cc.library_fingerprint != ?
+            ) AS postop_cache_stale
         FROM surgical_cases sc
         WHERE sc.deleted_at IS NULL
         ORDER BY sc.sort_order ASC, sc.title ASC
@@ -262,7 +276,12 @@ def create_surgical_case(
     conn.commit()
     row = conn.execute(
         """
-        SELECT sc.*, 0 AS has_preop_cache, 0 AS has_postop_cache
+        SELECT
+            sc.*,
+            0 AS has_preop_cache,
+            0 AS has_postop_cache,
+            0 AS preop_cache_stale,
+            0 AS postop_cache_stale
         FROM surgical_cases sc
         WHERE sc.id = ?
         """,
@@ -304,7 +323,7 @@ def _retrieve_case_chunks(
     )
 
     proc_query = build_consult_fts_query(f"{title} {keywords}")
-    proc_bm25 = bm25_search(conn, proc_query, specialty=None, limit=10) if proc_query else []
+    proc_bm25 = bm25_search(conn, proc_query, specialty=None, limit=24) if proc_query else []
 
     retrieval = consult_retrieve(
         conn=conn,
@@ -318,21 +337,38 @@ def _retrieve_case_chunks(
     merged: list[SearchHit] = []
     seen_ids: set[str] = set()
     limit = max(settings.top_k, 12)
+    # Reserve the majority of slots for phase-specific hybrid retrieval so Pre-Op and Post-Op differ meaningfully.
+    proc_bm25_budget = max(2, limit // 3)
+    # Cap manual_note chunks so dense Notion scripts never crowd out peer-reviewed guideline PDFs.
+    max_manual_notes = max(2, limit // 3)
+    manual_count = 0
 
-    # Prefer manual Notion notes & procedure-specific BM25 hits first, then fused hybrid chunks
-    for hit in proc_bm25:
-        if hit.chunk_id not in seen_ids:
-            seen_ids.add(hit.chunk_id)
-            merged.append(hit)
-            if len(merged) >= limit:
+    def _append_from(candidates: Sequence[SearchHit], target_len: int, *, respect_manual_cap: bool) -> None:
+        nonlocal manual_count
+        for hit in candidates:
+            if len(merged) >= target_len:
                 break
-
-    for hit in retrieval.retrieved_chunks:
-        if len(merged) >= limit:
-            break
-        if hit.chunk_id not in seen_ids:
+            if hit.chunk_id in seen_ids:
+                continue
+            if respect_manual_cap and hit.kind == "manual_note" and manual_count >= max_manual_notes:
+                continue
             seen_ids.add(hit.chunk_id)
             merged.append(hit)
+            if hit.kind == "manual_note":
+                manual_count += 1
+
+    # Prioritize peer-reviewed guideline PDF chunks over manual_note scripts in procedure BM25.
+    proc_ordered = sorted(proc_bm25, key=lambda h: 1 if h.kind == "manual_note" else 0)
+    _append_from(proc_ordered, proc_bm25_budget, respect_manual_cap=True)
+    _append_from(retrieval.retrieved_chunks, limit, respect_manual_cap=True)
+
+    # Backfill remaining capacity (first respecting manual cap, then allowing any remaining hits).
+    if len(merged) < limit:
+        _append_from(proc_ordered, limit, respect_manual_cap=True)
+    if len(merged) < limit:
+        _append_from(retrieval.retrieved_chunks, limit, respect_manual_cap=False)
+    if len(merged) < limit:
+        _append_from(proc_ordered, limit, respect_manual_cap=False)
 
     return merged[:limit], retrieval.best_cosine, retrieval.retrieval_warning
 
@@ -434,15 +470,38 @@ def _strictly_verify_checklist(
     )
 
 
-def _library_fingerprint(conn: sqlite3.Connection) -> str:
-    """Return a cheap library fingerprint that changes whenever guidelines, chunks, or notes change."""
-    g_cnt, g_max = conn.execute(
-        "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM guidelines"
+def _library_fingerprint(conn: sqlite3.Connection, settings: Optional[Settings] = None) -> str:
+    """Return a library fingerprint capturing guideline metadata, chunk/embedding state, scripts, and model config."""
+    g_rows = conn.execute(
+        """
+        SELECT id, title, specialty, year, embedding_model, created_at
+        FROM guidelines
+        ORDER BY id ASC
+        """
+    ).fetchall()
+    guidelines_digest = "|".join(
+        f"{r['id']}:{r['title']}:{r['specialty']}:{r['year']}:{r['embedding_model']}:{r['created_at']}"
+        for r in g_rows
+    )
+    c_cnt, c_max, c_emb, c_len = conn.execute(
+        """
+        SELECT COUNT(*),
+               COALESCE(MAX(rowid), 0),
+               COALESCE(SUM(CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(LENGTH(content)), 0)
+        FROM chunks
+        """
     ).fetchone()
-    c_cnt, c_max = conn.execute(
-        "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM chunks"
+    s_cnt, s_updated = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM illness_scripts"
     ).fetchone()
-    return f"{g_cnt}:{g_max}:{c_cnt}:{c_max}"
+    settings_sig = (
+        f"{settings.llm_model}:{settings.embedding_model}:{settings.min_cosine:.4f}:{settings.top_k}"
+        if settings is not None
+        else ""
+    )
+    raw = f"cases-v2::{guidelines_digest}::{c_cnt}:{c_max}:{c_emb}:{c_len}::{s_cnt}:{s_updated}::{settings_sig}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
 def get_or_generate_case_checklist(
@@ -465,15 +524,16 @@ def get_or_generate_case_checklist(
     if case_row is None:
         raise ValueError(f"Surgical case '{case_id}' not found.")
 
-    fingerprint = _library_fingerprint(conn)
+    fingerprint = _library_fingerprint(conn, settings=settings)
     if not refresh:
         cached_row = conn.execute(
             "SELECT response_json, library_fingerprint FROM case_checklists WHERE case_id = ? AND phase = ?",
             (case_id, phase),
         ).fetchone()
-        if cached_row is not None and str(cached_row["library_fingerprint"] or "") == fingerprint:
+        if cached_row is not None:
             parsed = CaseChecklistResponse.model_validate_json(cached_row["response_json"])
-            return parsed.model_copy(update={"cached": True})
+            is_stale = str(cached_row["library_fingerprint"] or "") != fingerprint
+            return parsed.model_copy(update={"cached": True, "cache_stale": is_stale})
 
     chunks, best_cosine, retrieval_warning = _retrieve_case_chunks(
         conn=conn,

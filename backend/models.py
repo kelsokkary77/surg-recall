@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 ChunkKind = Literal["text", "table", "manual_note", "figure_summary"]
@@ -89,6 +89,8 @@ class ManualNoteResponse(BaseModel):
 
     chunk: ChunkOut
     embedding_model: str
+    embedded: bool = True
+    warning: Optional[str] = None
 
 
 class SearchHit(BaseModel):
@@ -125,6 +127,7 @@ class SearchResponse(BaseModel):
     query: str
     specialty: Optional[str] = None
     sanitized_fts_query: str
+    highlight_terms: list[str] = Field(default_factory=list)
     active_embedding_model: str
     bm25_hits: list[SearchHit] = Field(default_factory=list)
     vector_hits: list[SearchHit] = Field(default_factory=list)
@@ -213,6 +216,17 @@ class CitationInput(BaseModel):
 
     chunk_id: str
     exact_excerpt: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_excerpt_alias(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "exact_excerpt" not in data:
+            for alt in ("excerpt", "quote", "text", "verbatim_excerpt"):
+                if isinstance(data.get(alt), str):
+                    data = dict(data)
+                    data["exact_excerpt"] = data[alt]
+                    break
+        return data
 
 
 class ConsultLLMOutput(BaseModel):
@@ -564,6 +578,48 @@ class AnswerCheckRequest(BaseModel):
     use_variant: bool = True
 
 
+class MCQOptionDraft(BaseModel):
+    """One LLM-authored MCQ option before server-side shuffling."""
+
+    text: str = Field(..., min_length=3, max_length=360)
+    is_correct: bool
+    explanation: str = Field(..., min_length=3, max_length=400)
+
+
+class CardMCQLLMOutput(BaseModel):
+    """Structured 4-choice surgical board MCQ generated from a recall card."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    options: list[MCQOptionDraft] = Field(..., min_length=4, max_length=4)
+
+
+class CardMCQOption(BaseModel):
+    """Serialized MCQ option returned to the client."""
+
+    text: str
+    is_correct: bool
+    explanation: str
+
+
+class CardMCQRequest(BaseModel):
+    """Request 4-option MCQ choices for a recall card."""
+
+    use_variant: bool = True
+    force_refresh: bool = False
+
+
+class CardMCQResponse(BaseModel):
+    """Shuffled 4-choice MCQ payload for an active recall card."""
+
+    card_id: str
+    question: str
+    options: list[CardMCQOption]
+    correct_index: int
+    source: Literal["ai", "deck_fallback"]
+    cached: bool = False
+
+
 CasePhase = Literal["preop", "postop"]
 
 
@@ -577,6 +633,8 @@ class SurgicalCaseOut(BaseModel):
     is_custom: bool = False
     has_preop_cache: bool = False
     has_postop_cache: bool = False
+    preop_cache_stale: bool = False
+    postop_cache_stale: bool = False
     created_at: str
 
 
@@ -667,4 +725,5 @@ class CaseChecklistResponse(BaseModel):
     retrieval_warning: Optional[str] = None
     active_llm_model: Optional[str] = None
     cached: bool = False
+    cache_stale: bool = False
     generated_at: str

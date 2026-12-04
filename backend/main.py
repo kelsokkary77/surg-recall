@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 import pymupdf
 from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 
 from backend.cases import (
@@ -24,10 +25,12 @@ from backend.cases import (
 from backend.config import Settings, get_settings
 from backend.consult import ConsultLLMClient, OpenAIConsultLLMClient, run_consult
 from backend.db import db_session, init_db, verify_fts5
-from backend.ingest import EmbeddingClient, OpenAIEmbeddingClient, add_manual_note, ingest_guideline
+from backend.ingest import EmbeddingClient, OpenAIEmbeddingClient, add_manual_note_with_status, ingest_guideline
 from backend.models import (
     AnswerCheckRequest,
     AnswerCheckResponse,
+    CardMCQRequest,
+    CardMCQResponse,
     CardReviewRequest,
     CardReviewResponse,
     CardUpdateRequest,
@@ -69,6 +72,7 @@ from backend.rag import VectorIndexCache, hybrid_search
 from backend.scenario_gen import (
     create_card_from_consult,
     evaluate_free_text_answer,
+    generate_card_mcq,
     generate_scenario_cards,
     get_train_summary,
     list_train_queue,
@@ -90,29 +94,52 @@ def get_vector_cache(request: Request) -> VectorIndexCache:
     return request.app.state.vector_cache
 
 
-def get_embedding_client(settings: Settings = Depends(get_app_settings)) -> EmbeddingClient:
+def _get_or_create_embedding_client(
+    request: Request,
+    settings: Settings,
+) -> Optional[EmbeddingClient]:
+    """Return a shared embedding client for the active settings, reusing per-key cooldown state."""
+    keys = settings.effective_embedding_api_keys
+    if not keys:
+        return None
+    base_url = settings.effective_embedding_base_url or None
+    cache_key = (base_url, keys)
+    cached_key = getattr(request.app.state, "embedding_client_cache_key", None)
+    cached_client = getattr(request.app.state, "embedding_client", None)
+    if cached_client is not None and cached_key == cache_key:
+        return cached_client
+    client = OpenAIEmbeddingClient(
+        api_key=keys,
+        base_url=base_url,
+    )
+    request.app.state.embedding_client_cache_key = cache_key
+    request.app.state.embedding_client = client
+    return client
+
+
+def get_embedding_client(
+    request: Request,
+    settings: Settings = Depends(get_app_settings),
+) -> EmbeddingClient:
     """Default dependency producing an OpenAI-compatible embedding client."""
-    try:
-        return OpenAIEmbeddingClient(
-            api_key=settings.effective_embedding_api_key,
-            base_url=settings.effective_embedding_base_url or None,
-        )
-    except ValueError as exc:
+    client = _get_or_create_embedding_client(request, settings)
+    if client is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        ) from exc
+            detail=(
+                "No embedding API key configured. Set EMBEDDING_API_KEY (or LLM_API_KEY) "
+                "in .env before uploading guidelines or running vector search."
+            ),
+        )
+    return client
 
 
-def get_optional_embedding_client(settings: Settings = Depends(get_app_settings)) -> Optional[EmbeddingClient]:
+def get_optional_embedding_client(
+    request: Request,
+    settings: Settings = Depends(get_app_settings),
+) -> Optional[EmbeddingClient]:
     """Return an embedding client if EMBEDDING_API_KEY or LLM_API_KEY is configured, else None."""
-    api_key = settings.effective_embedding_api_key
-    if not api_key:
-        return None
-    return OpenAIEmbeddingClient(
-        api_key=api_key,
-        base_url=settings.effective_embedding_base_url or None,
-    )
+    return _get_or_create_embedding_client(request, settings)
 
 
 def get_optional_llm_client(settings: Settings = Depends(get_app_settings)) -> Optional[ConsultLLMClient]:
@@ -267,18 +294,17 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
         if not pdf_bytes:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-        upload_sha = hashlib.sha256(pdf_bytes).hexdigest()
-        with db_session(settings.db_path) as conn:
-            for existing_row in conn.execute("SELECT id, title FROM guidelines").fetchall():
-                existing_pdf = settings.pdfs_dir / f"{existing_row['id']}.pdf"
-                if existing_pdf.exists() and hashlib.sha256(existing_pdf.read_bytes()).hexdigest() == upload_sha:
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail=f'This PDF is already uploaded as "{existing_row["title"]}".',
-                    )
-
-        try:
+        def _ingest_in_worker() -> GuidelineSummary:
+            upload_sha = hashlib.sha256(pdf_bytes).hexdigest()
             with db_session(settings.db_path) as conn:
+                for existing_row in conn.execute("SELECT id, title FROM guidelines").fetchall():
+                    existing_pdf = settings.pdfs_dir / f"{existing_row['id']}.pdf"
+                    if existing_pdf.exists() and hashlib.sha256(existing_pdf.read_bytes()).hexdigest() == upload_sha:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=f'This PDF is already uploaded as "{existing_row["title"]}".',
+                        )
+
                 guideline_id, _pages, _chunks, _report = ingest_guideline(
                     conn=conn,
                     settings=settings,
@@ -296,6 +322,17 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
                         (guideline_id,),
                     ).fetchone()[0]
                 )
+            assert row is not None
+            return _row_to_guideline_summary(
+                row,
+                settings.embedding_model,
+                pending_embedding_count=pending_count,
+            )
+
+        try:
+            summary = await run_in_threadpool(_ingest_in_worker)
+        except HTTPException:
+            raise
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except pymupdf.FileDataError as exc:
@@ -307,12 +344,7 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
             ) from exc
 
         vector_cache.invalidate()
-        assert row is not None
-        return _row_to_guideline_summary(
-            row,
-            settings.embedding_model,
-            pending_embedding_count=pending_count,
-        )
+        return summary
 
     @api.post("/guidelines/embed-pending", response_model=EmbedPendingResponse)
     def embed_pending(
@@ -410,10 +442,20 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
                 values.append(guideline_id)
                 conn.execute(f"UPDATE guidelines SET {', '.join(updates)} WHERE id = ?", values)
             row = conn.execute("SELECT * FROM guidelines WHERE id = ?", (guideline_id,)).fetchone()
+            pending_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM chunks WHERE guideline_id = ? AND embedding IS NULL",
+                    (guideline_id,),
+                ).fetchone()[0]
+            )
 
         vector_cache.invalidate()
         assert row is not None
-        return _row_to_guideline_summary(row, settings.embedding_model)
+        return _row_to_guideline_summary(
+            row,
+            settings.embedding_model,
+            pending_embedding_count=pending_count,
+        )
 
     @api.delete("/guidelines/{guideline_id}")
     def delete_guideline(
@@ -551,11 +593,11 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
         payload: ManualNoteRequest,
         settings: Settings = Depends(get_app_settings),
         vector_cache: VectorIndexCache = Depends(get_vector_cache),
-        embedding_client: EmbeddingClient = Depends(get_embedding_client),
+        embedding_client: Optional[EmbeddingClient] = Depends(get_optional_embedding_client),
     ) -> ManualNoteResponse:
         try:
             with db_session(settings.db_path) as conn:
-                chunk = add_manual_note(
+                chunk, embedded, warning = add_manual_note_with_status(
                     conn=conn,
                     guideline_id=guideline_id,
                     page_number=payload.page,
@@ -570,11 +612,16 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to embed manual note: {type(exc).__name__}: {exc}",
+                detail=f"Failed to create manual note: {type(exc).__name__}: {exc}",
             ) from exc
 
         vector_cache.invalidate()
-        return ManualNoteResponse(chunk=chunk, embedding_model=settings.embedding_model)
+        return ManualNoteResponse(
+            chunk=chunk,
+            embedding_model=settings.embedding_model,
+            embedded=embedded,
+            warning=warning,
+        )
 
     @api.get("/search", response_model=SearchResponse)
     def search(
@@ -663,17 +710,24 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
         filter_mode: str = Query(default="due"),
         system: Optional[str] = Query(default=None),
         card_mode: Optional[str] = Query(default=None),
+        source: Optional[str] = Query(default=None),
+        randomize: Optional[bool] = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
         settings: Settings = Depends(get_app_settings),
     ) -> TrainQueueResponse:
-        with db_session(settings.db_path) as conn:
-            return list_train_queue(
-                conn=conn,
-                filter_mode=filter_mode,
-                system=system,
-                card_mode=card_mode,
-                limit=limit,
-            )
+        try:
+            with db_session(settings.db_path) as conn:
+                return list_train_queue(
+                    conn=conn,
+                    filter_mode=filter_mode,
+                    system=system,
+                    card_mode=card_mode,
+                    source=source,
+                    randomize=randomize,
+                    limit=limit,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @api.post("/train/seed-scripts", response_model=SeedScriptsResponse)
     def train_seed_scripts(
@@ -786,6 +840,36 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
                 detail=f"Answer check failed: {type(exc).__name__}: {exc}",
             ) from exc
 
+    @api.post("/train/cards/{card_id}/mcq", response_model=CardMCQResponse)
+    def train_card_mcq(
+        card_id: str,
+        payload: CardMCQRequest,
+        settings: Settings = Depends(get_app_settings),
+        llm_client: Optional[ConsultLLMClient] = Depends(get_optional_llm_client),
+    ) -> CardMCQResponse:
+        try:
+            with db_session(settings.db_path) as conn:
+                return generate_card_mcq(
+                    conn=conn,
+                    settings=settings,
+                    llm_client=llm_client,
+                    card_id=card_id,
+                    use_variant=payload.use_variant,
+                    force_refresh=payload.force_refresh,
+                )
+        except ValueError as exc:
+            msg = str(exc)
+            if "not found" in msg.lower():
+                raise HTTPException(status_code=404, detail=msg) from exc
+            if "not configured" in msg.lower():
+                raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=msg) from exc
+            raise HTTPException(status_code=400, detail=msg) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"MCQ generation failed: {type(exc).__name__}: {exc}",
+            ) from exc
+
     @api.post("/train/cards/{card_id}/review", response_model=CardReviewResponse)
     def train_review_card(
         card_id: str,
@@ -837,7 +921,7 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
         settings: Settings = Depends(get_app_settings),
     ) -> SurgicalCaseListResponse:
         with db_session(settings.db_path) as conn:
-            return list_surgical_cases(conn)
+            return list_surgical_cases(conn, settings=settings)
 
     @api.post("/cases", response_model=SurgicalCaseOut, status_code=status.HTTP_201_CREATED)
     def cases_create(

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import statistics
+import threading
 import time
 import unicodedata
 import uuid
@@ -20,6 +22,9 @@ from backend.config import Settings
 from backend.models import ChunkOut, GuidelineReport, PageReport
 
 
+logger = logging.getLogger(__name__)
+
+
 class EmbeddingClient(Protocol):
     """Protocol for embedding batches of strings into float vectors."""
 
@@ -27,28 +32,165 @@ class EmbeddingClient(Protocol):
         ...
 
 
-class OpenAIEmbeddingClient:
-    """OpenAI-compatible embedding client using the official openai SDK."""
+def _normalize_api_keys(
+    api_key: str | Sequence[str],
+    fallback_api_keys: Sequence[str] = (),
+) -> list[str]:
+    """Normalize primary + fallback API keys into an ordered, deduplicated list."""
+    raw_items: list[str] = [api_key] if isinstance(api_key, str) else list(api_key)
+    raw_items.extend(fallback_api_keys)
 
-    def __init__(self, api_key: str, base_url: str | None = None) -> None:
-        if not api_key:
+    keys: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        for part in str(item).replace("\n", ",").split(","):
+            key = part.strip()
+            if key and key not in seen:
+                seen.add(key)
+                keys.append(key)
+    return keys
+
+
+def _is_daily_or_hard_quota_message(msg: str) -> bool:
+    """Return True when a quota/rate-limit error indicates daily or non-transient exhaustion."""
+    lower = msg.lower()
+    if "per day" in lower or "daily" in lower:
+        return True
+    if re.search(r"retry in \d+\s*[hm]", msg, re.IGNORECASE):
+        return True
+    if (
+        "exceeded your current quota" in lower
+        and "per minute" not in lower
+        and "tokens" not in lower
+        and not re.search(r"retry in \d+(?:\.\d+)?\s*s\b", msg, re.IGNORECASE)
+    ):
+        return True
+    return False
+
+
+def _is_splittable_rate_limit_message(msg: str) -> bool:
+    """Return True when a transient rate-limit error may succeed with smaller batch sizes."""
+    if _is_daily_or_hard_quota_message(msg):
+        return False
+    lower = msg.lower()
+    return any(
+        token in lower
+        for token in (
+            "tokens",
+            "30000",
+            "rate",
+            "tpm",
+            "rpm",
+            "too many requests",
+            "resource has been exhausted",
+            "resource_exhausted",
+            "quota",
+        )
+    )
+
+
+def _parse_short_retry_delay_seconds(msg: str, attempt: int) -> float:
+    """Compute backoff delay in seconds for transient per-minute rate limits."""
+    match = re.search(r"retry in (\d+(?:\.\d+)?)s", msg, re.IGNORECASE)
+    delay = (float(match.group(1)) + 1.5) if match else (15.0 * (attempt + 1))
+    return min(65.0, max(1.0, delay))
+
+
+def _parse_retry_cooldown_seconds(msg: str) -> float:
+    """Estimate cooldown duration in seconds from an API quota/rate-limit error message."""
+    hms = re.search(
+        r"retry in\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+(?:\.\d+)?)\s*s)?",
+        msg,
+        re.IGNORECASE,
+    )
+    if hms and any(hms.groups()):
+        hours = float(hms.group(1) or 0)
+        minutes = float(hms.group(2) or 0)
+        seconds = float(hms.group(3) or 0)
+        total = hours * 3600.0 + minutes * 60.0 + seconds
+        if total > 0:
+            return min(24 * 3600.0, total + 1.5)
+    if _is_daily_or_hard_quota_message(msg):
+        return 3600.0
+    return 60.0
+
+
+class OpenAIEmbeddingClient:
+    """OpenAI-compatible embedding client with automatic fallback across backup API keys."""
+
+    def __init__(
+        self,
+        api_key: str | Sequence[str],
+        base_url: str | None = None,
+        fallback_api_keys: Sequence[str] = (),
+    ) -> None:
+        keys = _normalize_api_keys(api_key, fallback_api_keys)
+        if not keys:
             raise ValueError(
                 "No embedding API key configured. Set EMBEDDING_API_KEY (or LLM_API_KEY) in .env before uploading guidelines or running vector search."
             )
         from openai import OpenAI
 
-        kwargs: dict[str, Any] = {"api_key": api_key}
+        base_kwargs: dict[str, Any] = {}
         if base_url:
-            kwargs["base_url"] = base_url
-        self._client = OpenAI(**kwargs)
+            base_kwargs["base_url"] = base_url
+        self._clients = [OpenAI(api_key=key, **base_kwargs) for key in keys]
+        self._client = self._clients[0]
+        self._lock = threading.Lock()
+        self._cooldown_until: list[float] = [0.0] * len(self._clients)
+        self._last_rate_limit_msgs: list[str] = [""] * len(self._clients)
+        self._last_rate_limit_excs: list[Exception | None] = [None] * len(self._clients)
+
+    def _client_pool(self) -> list[Any]:
+        clients = getattr(self, "_clients", None)
+        if clients:
+            return list(clients)
+        return [self._client]
+
+    def _ensure_state(
+        self, pool_len: int
+    ) -> tuple[threading.Lock, list[float], list[str], list[Exception | None]]:
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._lock = lock
+        cooldowns = getattr(self, "_cooldown_until", None)
+        if cooldowns is None or len(cooldowns) != pool_len:
+            cooldowns = [0.0] * pool_len
+            self._cooldown_until = cooldowns
+        last_msgs = getattr(self, "_last_rate_limit_msgs", None)
+        if last_msgs is None or len(last_msgs) != pool_len:
+            last_msgs = [""] * pool_len
+            self._last_rate_limit_msgs = last_msgs
+        last_excs = getattr(self, "_last_rate_limit_excs", None)
+        if last_excs is None or len(last_excs) != pool_len:
+            last_excs = [None] * pool_len
+            self._last_rate_limit_excs = last_excs
+        return lock, cooldowns, last_msgs, last_excs
+
+    def _select_candidate_indices(self, pool_len: int) -> list[int]:
+        lock, cooldowns, _last_msgs, _last_excs = self._ensure_state(pool_len)
+        with lock:
+            now = time.monotonic()
+            return [i for i in range(pool_len) if cooldowns[i] <= now]
 
     def embed(self, texts: Sequence[str], model: str) -> list[list[float]]:
         if not texts:
             return []
-        return self._embed_with_retry(list(texts), model=model)
+        items = list(texts)
+        pool = self._client_pool()
+        if len(pool) == 1:
+            return self._embed_with_retry(items, model=model, client=pool[0])
+        return self._embed_with_fallback(pool, items, model=model)
 
-    def _embed_single_call(self, texts: list[str], model: str) -> list[list[float]]:
-        response = self._client.embeddings.create(model=model, input=texts)
+    def _embed_single_call(
+        self,
+        texts: list[str],
+        model: str,
+        client: Any = None,
+    ) -> list[list[float]]:
+        active_client = client if client is not None else self._client
+        response = active_client.embeddings.create(model=model, input=texts)
         items = list(response.data)
         none_count = sum(1 for item in items if item.index is None)
         if none_count == 0:
@@ -60,32 +202,118 @@ class OpenAIEmbeddingClient:
             ordered = items
         return [list(item.embedding) for item in ordered]
 
+    def _embed_with_fallback(
+        self,
+        pool: list[Any],
+        texts: list[str],
+        model: str,
+    ) -> list[list[float]]:
+        candidates = self._select_candidate_indices(len(pool))
+        lock, cooldowns, last_msgs, last_excs = self._ensure_state(len(pool))
+
+        last_exc: Exception | None = None
+        transient_candidates: list[tuple[int, float, str]] = []
+
+        for idx in candidates:
+            try:
+                result = self._embed_single_call(texts, model=model, client=pool[idx])
+                with lock:
+                    cooldowns[idx] = 0.0
+                    last_msgs[idx] = ""
+                    last_excs[idx] = None
+                return result
+            except Exception as exc:
+                if not is_rate_limit_error(exc):
+                    raise
+                last_exc = exc
+                msg = str(exc)
+                cooldown = _parse_retry_cooldown_seconds(msg)
+                with lock:
+                    cooldowns[idx] = time.monotonic() + cooldown
+                    last_msgs[idx] = msg
+                    last_excs[idx] = exc
+                logger.warning(
+                    "Embedding key #%d hit quota/rate limit (%s); trying next key if available.",
+                    idx + 1,
+                    type(exc).__name__,
+                )
+                if not _is_daily_or_hard_quota_message(msg):
+                    transient_candidates.append((idx, cooldown, msg))
+
+        if not transient_candidates:
+            with lock:
+                now = time.monotonic()
+                for idx in range(len(pool)):
+                    remaining = cooldowns[idx] - now
+                    if 0.0 < remaining <= 70.0:
+                        transient_candidates.append((idx, remaining, last_msgs[idx]))
+                    if last_exc is None and last_excs[idx] is not None:
+                        last_exc = last_excs[idx]
+
+        if transient_candidates:
+            retry_idx, wait_hint, transient_msg = min(transient_candidates, key=lambda item: item[1])
+            time.sleep(min(65.0, max(1.0, wait_hint)))
+            if len(texts) > 16 and _is_splittable_rate_limit_message(transient_msg):
+                mid = len(texts) // 2
+                left = self._embed_with_retry(
+                    texts[:mid], model=model, max_retries=3, client=pool[retry_idx]
+                )
+                right = self._embed_with_retry(
+                    texts[mid:], model=model, max_retries=3, client=pool[retry_idx]
+                )
+                with lock:
+                    cooldowns[retry_idx] = 0.0
+                    last_msgs[retry_idx] = ""
+                    last_excs[retry_idx] = None
+                return left + right
+            result = self._embed_with_retry(
+                texts, model=model, max_retries=3, client=pool[retry_idx]
+            )
+            with lock:
+                cooldowns[retry_idx] = 0.0
+                last_msgs[retry_idx] = ""
+                last_excs[retry_idx] = None
+            return result
+
+        if last_exc is not None:
+            raise last_exc
+
+        # Safety fallback if an external caller manually populated _cooldown_until without a cached exception
+        with lock:
+            soonest_idx = min(range(len(pool)), key=lambda i: (cooldowns[i], i))
+        return self._embed_with_retry(texts, model=model, max_retries=1, client=pool[soonest_idx])
+
     def _embed_with_retry(
         self,
         texts: list[str],
         model: str,
         max_retries: int = 4,
+        client: Any = None,
     ) -> list[list[float]]:
-        from openai import RateLimitError
-
+        active_client = client if client is not None else self._client
         for attempt in range(max_retries + 1):
             try:
-                return self._embed_single_call(texts, model=model)
-            except RateLimitError as exc:
+                return self._embed_single_call(texts, model=model, client=active_client)
+            except Exception as exc:
+                if not is_rate_limit_error(exc):
+                    raise
                 msg = str(exc)
-                if "per day" in msg.lower() or re.search(r"retry in \d+\s*[hm]", msg, re.IGNORECASE):
+                if _is_daily_or_hard_quota_message(msg):
                     raise
                 if attempt >= max_retries:
                     raise
-                match = re.search(r"retry in (\d+(?:\.\d+)?)s", msg, re.IGNORECASE)
-                delay = (float(match.group(1)) + 1.5) if match else (15.0 * (attempt + 1))
-                time.sleep(min(65.0, max(1.0, delay)))
-                # If a large batch hits a per-minute token ceiling, split it into smaller sub-batches
-                if len(texts) > 16 and ("tokens" in msg.lower() or "30000" in msg or "rate" in msg.lower()):
+                delay = _parse_short_retry_delay_seconds(msg, attempt)
+                time.sleep(delay)
+                # If a large batch hits a per-minute token/rate ceiling, split it into smaller sub-batches
+                if len(texts) > 16 and _is_splittable_rate_limit_message(msg):
                     mid = len(texts) // 2
                     sub_retries = max(2, max_retries - attempt)
-                    left = self._embed_with_retry(texts[:mid], model=model, max_retries=sub_retries)
-                    right = self._embed_with_retry(texts[mid:], model=model, max_retries=sub_retries)
+                    left = self._embed_with_retry(
+                        texts[:mid], model=model, max_retries=sub_retries, client=active_client
+                    )
+                    right = self._embed_with_retry(
+                        texts[mid:], model=model, max_retries=sub_retries, client=active_client
+                    )
                     return left + right
         return []
 
@@ -1319,15 +1547,15 @@ def ingest_guideline(
     return guideline_id, page_count, len(draft_chunks), report
 
 
-def add_manual_note(
+def add_manual_note_with_status(
     conn: sqlite3.Connection,
     guideline_id: str,
     page_number: int,
     text: str,
     embedding_model: str,
     embedding_client: EmbeddingClient | None,
-) -> ChunkOut:
-    """Create, embed (or defer cleanly on quota), and index a manual_note chunk for a guideline page."""
+) -> tuple[ChunkOut, bool, str | None]:
+    """Create, embed (or defer cleanly on quota/missing key), and index a manual_note chunk."""
     clean_text = text.strip()
     if not clean_text:
         raise ValueError("Note text cannot be empty.")
@@ -1352,12 +1580,14 @@ def add_manual_note(
     ).fetchone()
     section_header = str(sec_row["section_header"]) if sec_row else "Manual Note"
 
-    emb_blob = embed_chunks_gracefully(
+    emb_blobs, warning = embed_chunks_gracefully(
         [clean_text],
         embedding_client=embedding_client,
         model=embedding_model,
         batch_size=64,
-    )[0][0]
+    )
+    emb_blob = emb_blobs[0]
+    embedded = emb_blob is not None
 
     chunk_id = str(uuid.uuid4())
     conn.execute(
@@ -1377,7 +1607,7 @@ def add_manual_note(
         (guideline_id,),
     )
 
-    return ChunkOut(
+    chunk = ChunkOut(
         id=chunk_id,
         guideline_id=guideline_id,
         page_number=page_number,
@@ -1385,3 +1615,24 @@ def add_manual_note(
         kind="manual_note",
         content=clean_text,
     )
+    return chunk, embedded, warning
+
+
+def add_manual_note(
+    conn: sqlite3.Connection,
+    guideline_id: str,
+    page_number: int,
+    text: str,
+    embedding_model: str,
+    embedding_client: EmbeddingClient | None,
+) -> ChunkOut:
+    """Create, embed (or defer cleanly on quota), and index a manual_note chunk for a guideline page."""
+    chunk, _embedded, _warning = add_manual_note_with_status(
+        conn=conn,
+        guideline_id=guideline_id,
+        page_number=page_number,
+        text=text,
+        embedding_model=embedding_model,
+        embedding_client=embedding_client,
+    )
+    return chunk

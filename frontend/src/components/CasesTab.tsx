@@ -1,12 +1,10 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
   BookOpen,
   CheckCircle2,
   CheckSquare,
-  ChevronDown,
-  ChevronRight,
   ClipboardCheck,
   FlaskConical,
   Loader2,
@@ -16,8 +14,7 @@ import {
   Search,
   ShieldAlert,
   Square,
-  Stethoscope,
-  Trash2
+  Stethoscope
 } from "lucide-react";
 import {
   createSurgicalCase,
@@ -33,6 +30,8 @@ import type {
   SurgicalCaseOut,
   VerifiedCitation
 } from "../types";
+import { CollapsibleSection } from "./CollapsibleSection";
+import { ConfirmDeleteButton } from "./ConfirmDeleteButton";
 import { PageInspector } from "./PageInspector";
 
 const SYSTEM_OPTIONS = [
@@ -61,11 +60,18 @@ function loadCheckedIds(caseId: string, phase: CasePhase): Set<string> {
   }
 }
 
-export function CasesTab() {
+export function CasesTab({
+  guidelinesVersion = 0,
+  onGuidelinesMutated
+}: {
+  guidelinesVersion?: number;
+  onGuidelinesMutated?: () => void;
+} = {}) {
   const [cases, setCases] = useState<SurgicalCaseOut[]>([]);
   const [guidelines, setGuidelines] = useState<GuidelineSummary[]>([]);
   const [loadingCases, setLoadingCases] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
+  const [deletingCaseId, setDeletingCaseId] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [systemFilter, setSystemFilter] = useState("all");
@@ -88,10 +94,17 @@ export function CasesTab() {
 
   const [citationsOpen, setCitationsOpen] = useState(false);
   const [chunksOpen, setChunksOpen] = useState(false);
+  const checklistRequestIdRef = useRef(0);
   const [inspectTarget, setInspectTarget] = useState<{
     guideline: GuidelineSummary;
     page: number;
   } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      checklistRequestIdRef.current += 1;
+    };
+  }, []);
 
   const loadDirectory = useCallback(async () => {
     setLoadingCases(true);
@@ -109,7 +122,7 @@ export function CasesTab() {
 
   useEffect(() => {
     void loadDirectory();
-  }, [loadDirectory]);
+  }, [loadDirectory, guidelinesVersion]);
 
   const systemPills = useMemo(() => {
     const present = Array.from(new Set(cases.map((c) => c.system))).sort();
@@ -131,8 +144,10 @@ export function CasesTab() {
 
   const openChecklist = useCallback(
     async (targetCase: SurgicalCaseOut, phase: CasePhase, refresh = false) => {
+      const reqId = ++checklistRequestIdRef.current;
       setSelectedCase(targetCase);
       setActivePhase(phase);
+      setChecklist(null);
       setLoadingChecklist(true);
       setChecklistError(null);
       setCitationsOpen(false);
@@ -140,26 +155,31 @@ export function CasesTab() {
       setCheckedIds(loadCheckedIds(targetCase.id, phase));
       try {
         const res = await fetchCaseChecklist(targetCase.id, phase, refresh);
+        if (reqId !== checklistRequestIdRef.current) return;
         setChecklist(res);
-        // Sync cache badge cleanly on case card
-        setCases((prev) =>
-          prev.map((c) =>
-            c.id === targetCase.id
-              ? {
-                  ...c,
-                  has_preop_cache: phase === "preop" ? true : c.has_preop_cache,
-                  has_postop_cache: phase === "postop" ? true : c.has_postop_cache
-                }
-              : c
-          )
-        );
+        // Sync cache badge cleanly on case card and detail view
+        const updateCaseCacheFlags = (c: SurgicalCaseOut): SurgicalCaseOut =>
+          c.id === targetCase.id
+            ? {
+                ...c,
+                has_preop_cache: phase === "preop" ? true : c.has_preop_cache,
+                has_postop_cache: phase === "postop" ? true : c.has_postop_cache,
+                preop_cache_stale: phase === "preop" ? Boolean(res.cache_stale) : c.preop_cache_stale,
+                postop_cache_stale: phase === "postop" ? Boolean(res.cache_stale) : c.postop_cache_stale
+              }
+            : c;
+        setCases((prev) => prev.map(updateCaseCacheFlags));
+        setSelectedCase((prev) => (prev ? updateCaseCacheFlags(prev) : prev));
       } catch (err) {
+        if (reqId !== checklistRequestIdRef.current) return;
         setChecklist(null);
         setChecklistError(
           err instanceof Error ? err.message : "Failed to load guideline checklist."
         );
       } finally {
-        setLoadingChecklist(false);
+        if (reqId === checklistRequestIdRef.current) {
+          setLoadingChecklist(false);
+        }
       }
     },
     []
@@ -222,7 +242,7 @@ export function CasesTab() {
   }
 
   async function handleDeleteCase(targetCase: SurgicalCaseOut) {
-    if (!window.confirm(`Remove "${targetCase.title}" from Surgical Cases?`)) return;
+    setDeletingCaseId(targetCase.id);
     try {
       await deleteSurgicalCase(targetCase.id);
       setCases((prev) => prev.filter((c) => c.id !== targetCase.id));
@@ -233,6 +253,8 @@ export function CasesTab() {
       }
     } catch (err) {
       setListError(err instanceof Error ? err.message : "Could not delete surgical case.");
+    } finally {
+      setDeletingCaseId(null);
     }
   }
 
@@ -263,6 +285,8 @@ export function CasesTab() {
               <button
                 type="button"
                 onClick={() => {
+                  checklistRequestIdRef.current += 1;
+                  setLoadingChecklist(false);
                   setSelectedCase(null);
                   setActivePhase(null);
                   setChecklist(null);
@@ -287,14 +311,14 @@ export function CasesTab() {
             </div>
 
             {selectedCase.is_custom && (
-              <button
-                type="button"
-                onClick={() => void handleDeleteCase(selectedCase)}
-                aria-label={`Delete ${selectedCase.title}`}
-                className="h-9 px-2.5 rounded-xl bg-bg hover:bg-rose-950/50 border border-borderSubtle text-slate-400 hover:text-rose-300 text-xs flex items-center gap-1 shrink-0"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+              <div className="shrink-0">
+                <ConfirmDeleteButton
+                  compact
+                  itemLabel={selectedCase.title}
+                  busy={deletingCaseId === selectedCase.id}
+                  onConfirm={() => handleDeleteCase(selectedCase)}
+                />
+              </div>
             )}
           </div>
 
@@ -319,8 +343,14 @@ export function CasesTab() {
                 <div className="text-sm font-bold flex items-center gap-2">
                   Pre-Op Labs &amp; Prep
                   {selectedCase.has_preop_cache && (
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                      Cached
+                    <span
+                      className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                        selectedCase.preop_cache_stale
+                          ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                          : "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                      }`}
+                    >
+                      {selectedCase.preop_cache_stale ? "Cached · Update" : "Cached"}
                     </span>
                   )}
                 </div>
@@ -349,8 +379,14 @@ export function CasesTab() {
                 <div className="text-sm font-bold flex items-center gap-2">
                   Post-Op Checks &amp; Complications
                   {selectedCase.has_postop_cache && (
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                      Cached
+                    <span
+                      className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                        selectedCase.postop_cache_stale
+                          ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                          : "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                      }`}
+                    >
+                      {selectedCase.postop_cache_stale ? "Cached · Update" : "Cached"}
                     </span>
                   )}
                 </div>
@@ -411,8 +447,13 @@ export function CasesTab() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-400">
-                <span>{checklist.cached ? "Cached" : "Freshly verified"}</span>
-                {checklist.active_llm_model && <span>• {checklist.active_llm_model}</span>}
+                <span>
+                  {checklist.cached
+                    ? checklist.cache_stale
+                      ? "Cached (app/library updated)"
+                      : "Cached"
+                    : "Freshly verified"}
+                </span>
                 {checkedIds.size > 0 && (
                   <button
                     type="button"
@@ -426,7 +467,11 @@ export function CasesTab() {
                 <button
                   type="button"
                   onClick={() => void openChecklist(selectedCase, checklist.phase, true)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-bg hover:bg-surfaceElevated border border-borderSubtle text-sky-300 font-sans text-xs font-semibold"
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-bg hover:bg-surfaceElevated border font-sans text-xs font-semibold ${
+                    checklist.cached && checklist.cache_stale
+                      ? "border-amber-500/40 text-amber-300"
+                      : "border-borderSubtle text-sky-300"
+                  }`}
                 >
                   <RefreshCw className="w-3 h-3" />
                   Refresh
@@ -449,7 +494,7 @@ export function CasesTab() {
                     <div className="font-bold text-amber-200">
                       {checklist.insufficient_evidence
                         ? "Insufficient Guideline Evidence"
-                        : "Guideline Coverage Gaps (Strict Mode)"}
+                        : "Procedure-Specific Guideline Note"}
                     </div>
                     {checklist.evidence_gap_note && <p>{checklist.evidence_gap_note}</p>}
                     {checklist.missing_guidelines_note && (
@@ -561,96 +606,76 @@ export function CasesTab() {
             ))}
 
             {/* Collapsible Citations */}
-            <section className="bg-surface border border-borderSubtle rounded-2xl overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setCitationsOpen((v) => !v)}
-                className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-surfaceElevated/40 transition"
-              >
-                <span className="text-sm font-bold text-white flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                  Verified Guideline Citations ({checklist.citations.length})
-                </span>
-                {citationsOpen ? (
-                  <ChevronDown className="w-4 h-4 text-slate-400" />
-                ) : (
-                  <ChevronRight className="w-4 h-4 text-slate-400" />
-                )}
-              </button>
-              {citationsOpen && (
-                <div className="px-4 pb-4 space-y-2.5 border-t border-borderSubtle pt-3">
-                  {checklist.citations.length === 0 ? (
-                    <p className="text-xs text-slate-400">No verified citations returned.</p>
-                  ) : (
-                    checklist.citations.map((cit, idx) => {
-                      const canOpen = guidelines.some((g) => g.id === cit.guideline_id);
-                      return (
-                        <div
-                          key={`${cit.chunk_id}-${idx}`}
-                          className="rounded-xl bg-bg border border-emerald-500/25 p-3 space-y-1.5"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                            <span className="font-semibold text-emerald-300">
-                              {cit.guideline_title} • p.{cit.page_number}
-                              {cit.section ? ` • ${cit.section}` : ""}
-                            </span>
-                            {canOpen && (
-                              <button
-                                type="button"
-                                onClick={() => openCitationPage(cit)}
-                                className="text-[11px] text-sky-400 hover:underline font-semibold"
-                              >
-                                Inspect Page {cit.page_number}
-                              </button>
-                            )}
-                          </div>
-                          <blockquote className="text-xs text-slate-300 italic border-l-2 border-emerald-500/40 pl-2.5">
-                            &ldquo;{cit.exact_excerpt}&rdquo;
-                          </blockquote>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
+            <CollapsibleSection
+              open={citationsOpen}
+              onToggle={() => setCitationsOpen((v) => !v)}
+              title={
+                <>
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>Verified Guideline Citations ({checklist.citations.length})</span>
+                </>
+              }
+            >
+              {checklist.citations.length === 0 ? (
+                <p className="text-xs text-slate-400">No verified citations returned.</p>
+              ) : (
+                checklist.citations.map((cit, idx) => {
+                  const canOpen = guidelines.some((g) => g.id === cit.guideline_id);
+                  return (
+                    <div
+                      key={`${cit.chunk_id}-${idx}`}
+                      className="rounded-xl bg-bg border border-emerald-500/25 p-3 space-y-1.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-emerald-300">
+                          {cit.guideline_title} • p.{cit.page_number}
+                          {cit.section ? ` • ${cit.section}` : ""}
+                        </span>
+                        {canOpen && (
+                          <button
+                            type="button"
+                            onClick={() => openCitationPage(cit)}
+                            className="text-[11px] text-sky-400 hover:underline font-semibold"
+                          >
+                            Inspect Page {cit.page_number}
+                          </button>
+                        )}
+                      </div>
+                      <blockquote className="text-xs text-slate-300 italic border-l-2 border-emerald-500/40 pl-2.5">
+                        &ldquo;{cit.exact_excerpt}&rdquo;
+                      </blockquote>
+                    </div>
+                  );
+                })
               )}
-            </section>
+            </CollapsibleSection>
 
             {/* Collapsible Retrieved Source Chunks */}
-            <section className="bg-surface border border-borderSubtle rounded-2xl overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setChunksOpen((v) => !v)}
-                className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-surfaceElevated/40 transition"
-              >
-                <span className="text-sm font-bold text-white flex items-center gap-2">
-                  <BookOpen className="w-4 h-4 text-sky-400" />
-                  Retrieved Source Chunks ({checklist.retrieved_chunks.length})
-                </span>
-                {chunksOpen ? (
-                  <ChevronDown className="w-4 h-4 text-slate-400" />
-                ) : (
-                  <ChevronRight className="w-4 h-4 text-slate-400" />
-                )}
-              </button>
-              {chunksOpen && (
-                <div className="px-4 pb-4 space-y-2.5 border-t border-borderSubtle pt-3">
-                  {checklist.retrieved_chunks.map((hit) => (
-                    <div
-                      key={hit.chunk_id}
-                      className="rounded-xl bg-bg border border-borderSubtle p-3 space-y-1.5"
-                    >
-                      <div className="text-xs font-semibold text-sky-300">
-                        {hit.guideline_title} • p.{hit.page_number}
-                        {hit.section_header ? ` • ${hit.section_header}` : ""}
-                      </div>
-                      <p className="text-xs text-slate-300 leading-relaxed whitespace-pre-wrap">
-                        {hit.content}
-                      </p>
-                    </div>
-                  ))}
+            <CollapsibleSection
+              open={chunksOpen}
+              onToggle={() => setChunksOpen((v) => !v)}
+              title={
+                <>
+                  <BookOpen className="w-4 h-4 text-sky-400 shrink-0" />
+                  <span>Retrieved Source Chunks ({checklist.retrieved_chunks.length})</span>
+                </>
+              }
+            >
+              {checklist.retrieved_chunks.map((hit) => (
+                <div
+                  key={hit.chunk_id}
+                  className="rounded-xl bg-bg border border-borderSubtle p-3 space-y-1.5"
+                >
+                  <div className="text-xs font-semibold text-sky-300">
+                    {hit.guideline_title} • p.{hit.page_number}
+                    {hit.section_header ? ` • ${hit.section_header}` : ""}
+                  </div>
+                  <p className="text-xs text-slate-300 leading-relaxed whitespace-pre-wrap">
+                    {hit.content}
+                  </p>
                 </div>
-              )}
-            </section>
+              ))}
+            </CollapsibleSection>
           </div>
         )}
 
@@ -661,6 +686,7 @@ export function CasesTab() {
             onClose={() => setInspectTarget(null)}
             onNoteAdded={() => {
               void loadDirectory();
+              onGuidelinesMutated?.();
             }}
           />
         )}
@@ -701,33 +727,51 @@ export function CasesTab() {
             className="rounded-xl bg-bg border border-borderSubtle p-3 space-y-2.5"
           >
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <input
-                type="text"
-                required
-                value={newTitle}
-                onChange={(e) => setNewTitle(e.target.value)}
-                placeholder="Procedure name (e.g., Splenectomy, Parathyroidectomy)"
-                className="h-10 rounded-xl bg-surface border border-borderSubtle px-3 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
-              />
-              <select
-                value={newSystem}
-                onChange={(e) => setNewSystem(e.target.value)}
-                className="h-10 rounded-xl bg-surface border border-borderSubtle px-3 text-sm text-white focus:outline-none focus:border-sky-400"
-              >
-                {SYSTEM_OPTIONS.map((opt) => (
-                  <option key={opt} value={opt}>
-                    {opt}
-                  </option>
-                ))}
-              </select>
+              <div>
+                <label htmlFor="new-case-title" className="sr-only">
+                  Procedure name
+                </label>
+                <input
+                  id="new-case-title"
+                  type="text"
+                  required
+                  value={newTitle}
+                  onChange={(e) => setNewTitle(e.target.value)}
+                  placeholder="Procedure name (e.g., Splenectomy, Parathyroidectomy)"
+                  className="w-full h-11 rounded-xl bg-surface border border-borderSubtle px-3 text-sm text-white placeholder:text-slate-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 focus:border-sky-400"
+                />
+              </div>
+              <div>
+                <label htmlFor="new-case-system" className="sr-only">
+                  Surgical system
+                </label>
+                <select
+                  id="new-case-system"
+                  value={newSystem}
+                  onChange={(e) => setNewSystem(e.target.value)}
+                  className="w-full h-11 rounded-xl bg-surface border border-borderSubtle px-3 text-sm text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 focus:border-sky-400"
+                >
+                  {SYSTEM_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
-            <input
-              type="text"
-              value={newKeywords}
-              onChange={(e) => setNewKeywords(e.target.value)}
-              placeholder="Optional search keywords (auto-uses procedure name if blank)"
-              className="w-full h-10 rounded-xl bg-surface border border-borderSubtle px-3 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
-            />
+            <div>
+              <label htmlFor="new-case-keywords" className="sr-only">
+                Search keywords
+              </label>
+              <input
+                id="new-case-keywords"
+                type="text"
+                value={newKeywords}
+                onChange={(e) => setNewKeywords(e.target.value)}
+                placeholder="Optional search keywords (auto-uses procedure name if blank)"
+                className="w-full h-11 rounded-xl bg-surface border border-borderSubtle px-3 text-sm text-white placeholder:text-slate-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 focus:border-sky-400"
+              />
+            </div>
             {createError && <p className="text-xs text-rose-300">{createError}</p>}
             <div className="flex justify-end gap-2">
               <button
@@ -750,32 +794,36 @@ export function CasesTab() {
         )}
 
         {/* Search & System Filter */}
-        <div className="relative">
-          <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="search"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Filter surgical procedures (e.g., cholecystectomy, hernia, RYGB)..."
-            className="w-full h-10 rounded-xl bg-bg border border-borderSubtle pl-9 pr-3 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
-          />
-        </div>
-
-        <div className="flex flex-wrap gap-1.5">
-          {systemPills.map((sys) => (
-            <button
-              key={sys}
-              type="button"
-              onClick={() => setSystemFilter(sys)}
-              className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition ${
-                systemFilter === sys
-                  ? "bg-sky-500/20 text-sky-300 border-sky-500/40"
-                  : "bg-bg text-slate-400 border-borderSubtle hover:text-slate-200"
-              }`}
-            >
-              {sys === "all" ? `All (${cases.length})` : sys}
-            </button>
-          ))}
+        <div className="flex flex-col sm:flex-row gap-2">
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+            <label htmlFor="cases-search" className="sr-only">
+              Filter surgical procedures
+            </label>
+            <input
+              id="cases-search"
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter surgical procedures (e.g., cholecystectomy, hernia, RYGB)..."
+              className="w-full h-11 rounded-xl bg-bg border border-borderSubtle pl-9 pr-3 text-sm text-white placeholder:text-slate-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 focus:border-sky-400"
+            />
+          </div>
+          <label htmlFor="cases-system-filter" className="sr-only">
+            Filter procedures by system
+          </label>
+          <select
+            id="cases-system-filter"
+            value={systemFilter}
+            onChange={(e) => setSystemFilter(e.target.value)}
+            className="h-11 px-3 rounded-xl bg-bg border border-borderSubtle text-sm text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 focus:border-sky-400"
+          >
+            {systemPills.map((sys) => (
+              <option key={sys} value={sys}>
+                {sys === "all" ? `All systems (${cases.length})` : sys}
+              </option>
+            ))}
+          </select>
         </div>
       </section>
 
@@ -830,21 +878,31 @@ export function CasesTab() {
                 <button
                   type="button"
                   onClick={() => void openChecklist(item, "preop", false)}
-                  className="h-9 px-2.5 rounded-xl bg-bg hover:bg-sky-500/15 border border-borderSubtle hover:border-sky-500/40 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 transition"
+                  className="h-11 px-2.5 rounded-xl bg-bg hover:bg-sky-500/15 border border-borderSubtle hover:border-sky-500/40 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 transition"
                 >
-                  <FlaskConical className="w-3.5 h-3.5 text-sky-400" />
+                  <FlaskConical className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
                   Pre-Op
-                  {item.has_preop_cache && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
+                  {item.has_preop_cache && (
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        item.preop_cache_stale ? "bg-amber-400" : "bg-emerald-400"
+                      }`}
+                    />
+                  )}
                 </button>
                 <button
                   type="button"
                   onClick={() => void openChecklist(item, "postop", false)}
-                  className="h-9 px-2.5 rounded-xl bg-bg hover:bg-sky-500/15 border border-borderSubtle hover:border-sky-500/40 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 transition"
+                  className="h-11 px-2.5 rounded-xl bg-bg hover:bg-sky-500/15 border border-borderSubtle hover:border-sky-500/40 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 transition"
                 >
-                  <Stethoscope className="w-3.5 h-3.5 text-amber-400" />
+                  <Stethoscope className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
                   Post-Op
                   {item.has_postop_cache && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        item.postop_cache_stale ? "bg-amber-400" : "bg-emerald-400"
+                      }`}
+                    />
                   )}
                 </button>
               </div>

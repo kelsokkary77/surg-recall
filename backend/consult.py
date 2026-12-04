@@ -106,17 +106,25 @@ def _strip_json_fences(raw_text: str) -> str:
 class OpenAIConsultLLMClient:
     """OpenAI-compatible JSON-mode client for DeepSeek, OpenAI, Gemini, etc."""
 
-    def __init__(self, api_key: str, base_url: str | None = None) -> None:
-        if not api_key:
+    def __init__(self, api_key: str | Sequence[str], base_url: str | None = None) -> None:
+        raw_items = [api_key] if isinstance(api_key, str) else list(api_key)
+        keys: list[str] = []
+        for item in raw_items:
+            for part in str(item).replace("\n", ",").split(","):
+                k = part.strip()
+                if k and k not in keys:
+                    keys.append(k)
+        if not keys:
             raise ValueError(
                 "No LLM API key configured. Set LLM_API_KEY in .env before running consults."
             )
         from openai import OpenAI
 
-        kwargs: dict[str, Any] = {"api_key": api_key}
+        kwargs: dict[str, Any] = {"timeout": 30.0, "max_retries": 1}
         if base_url:
             kwargs["base_url"] = base_url
-        self._client = OpenAI(**kwargs)
+        self._clients = [OpenAI(api_key=k, **kwargs) for k in keys]
+        self._client = self._clients[0]
 
     def _call_completion(
         self,
@@ -125,16 +133,40 @@ class OpenAIConsultLLMClient:
         use_json_object_mode: bool = True,
         temperature: float = 0.1,
     ) -> str:
-        kwargs: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-        }
-        if use_json_object_mode:
-            kwargs["response_format"] = {"type": "json_object"}
-        response = self._client.chat.completions.create(**kwargs)
-        content = response.choices[0].message.content or ""
-        return _strip_json_fences(content)
+        from openai import APITimeoutError, AuthenticationError, InternalServerError, PermissionDeniedError, RateLimitError
+
+        clients = getattr(self, "_clients", None) or [self._client]
+        candidate_models = [model]
+        if "gemini" in model.lower():
+            for fb_model in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+                if fb_model not in candidate_models:
+                    candidate_models.append(fb_model)
+
+        last_exc: Exception | None = None
+        for active_model in candidate_models:
+            kwargs: dict[str, Any] = {
+                "model": active_model,
+                "messages": messages,
+                "temperature": temperature,
+            }
+            if use_json_object_mode:
+                kwargs["response_format"] = {"type": "json_object"}
+            for client in clients:
+                try:
+                    response = client.chat.completions.create(**kwargs)
+                    content = response.choices[0].message.content or ""
+                    return _strip_json_fences(content)
+                except (
+                    RateLimitError,
+                    InternalServerError,
+                    APITimeoutError,
+                    AuthenticationError,
+                    PermissionDeniedError,
+                ) as exc:
+                    last_exc = exc
+                    continue
+        assert last_exc is not None
+        raise last_exc
 
     def generate_structured_json(
         self,

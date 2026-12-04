@@ -59,6 +59,8 @@ export interface PageInspectResponse {
 export interface ManualNoteResponse {
   chunk: ChunkOut;
   embedding_model: string;
+  embedded?: boolean;
+  warning?: string | null;
 }
 
 export interface SearchHit {
@@ -89,6 +91,7 @@ export interface SearchResponse {
   query: string;
   specialty: string | null;
   sanitized_fts_query: string;
+  highlight_terms?: string[];
   active_embedding_model: string;
   bm25_hits: SearchHit[];
   vector_hits: SearchHit[];
@@ -325,6 +328,21 @@ export interface AnswerCheckResponse {
   critical_rule: string;
 }
 
+export interface CardMCQOption {
+  text: string;
+  is_correct: boolean;
+  explanation: string;
+}
+
+export interface CardMCQResponse {
+  card_id: string;
+  question: string;
+  options: CardMCQOption[];
+  correct_index: number;
+  source: "ai" | "deck_fallback";
+  cached: boolean;
+}
+
 export type CasePhase = "preop" | "postop";
 
 export interface SurgicalCaseOut {
@@ -335,6 +353,8 @@ export interface SurgicalCaseOut {
   is_custom: boolean;
   has_preop_cache: boolean;
   has_postop_cache: boolean;
+  preop_cache_stale?: boolean;
+  postop_cache_stale?: boolean;
   created_at: string;
 }
 
@@ -375,5 +395,6 @@ export interface CaseChecklistResponse {
   retrieval_warning: string | null;
   active_llm_model: string | null;
   cached: boolean;
+  cache_stale?: boolean;
   generated_at: string;
 }

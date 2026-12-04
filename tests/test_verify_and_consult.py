@@ -241,11 +241,12 @@ class TestVerifier:
         assert res.citations == []
         # Zero surviving citations forces insufficient_evidence=True
         assert res.insufficient_evidence is True
-        # Invalid evidence_chunk_ids removed -> item marked ungrounded
+        # Invalid or unverified evidence_chunk_ids removed -> items marked ungrounded
         assert res.ranked_differential[0].evidence_chunk_ids == []
         assert res.ranked_differential[0].ungrounded is True
-        assert res.management_algorithm.ungrounded is False
-        assert res.verification.items_ungrounded == 1
+        assert res.management_algorithm.evidence_chunk_ids == []
+        assert res.management_algorithm.ungrounded is True
+        assert res.verification.items_ungrounded == 2
 
     def test_model_cannot_inject_page_numbers_or_title(self, tmp_path: Path) -> None:
         db_path = tmp_path / "test.db"

@@ -545,10 +545,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     embedding_client = (
         OpenAIEmbeddingClient(
-            api_key=settings.effective_embedding_api_key,
+            api_key=settings.effective_embedding_api_keys,
             base_url=settings.effective_embedding_base_url or None,
         )
-        if settings.effective_embedding_api_key
+        if settings.effective_embedding_api_keys
         else None
     )
     llm_client = (

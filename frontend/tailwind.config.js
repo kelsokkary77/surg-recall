@@ -9,8 +9,7 @@ export default {
         surface: "rgb(var(--color-surface) / <alpha-value>)",
         surfaceElevated: "rgb(var(--color-surface-elevated) / <alpha-value>)",
         borderSubtle: "rgb(var(--color-border-subtle) / <alpha-value>)",
-        accent: "rgb(var(--color-accent) / <alpha-value>)",
-        accentBright: "rgb(var(--color-accent-bright) / <alpha-value>)"
+        accent: "rgb(var(--color-accent) / <alpha-value>)"
       }
     }
   },

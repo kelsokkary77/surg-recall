@@ -17,7 +17,7 @@ export function TokenGate({ onAuthenticated, initialError }: TokenGateProps) {
     e.preventDefault();
     const trimmed = token.trim();
     if (!trimmed) {
-      setError("Enter your APP_TOKEN from .env or server config.");
+      setError("Enter your server access token to continue.");
       return;
     }
     setChecking(true);
@@ -28,11 +28,11 @@ export function TokenGate({ onAuthenticated, initialError }: TokenGateProps) {
       onAuthenticated();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        setError("Token rejected. Verify APP_TOKEN matches your server.");
+        setError("Access token was rejected. Verify it matches your server configuration.");
       } else if (err instanceof Error) {
         setError(err.message);
       } else {
-        setError("Unable to reach server.");
+        setError("Unable to reach server. Check your connection and try again.");
       }
     } finally {
       setChecking(false);
@@ -45,25 +45,25 @@ export function TokenGate({ onAuthenticated, initialError }: TokenGateProps) {
         <div className="flex items-start justify-between gap-3 mb-4">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-11 h-11 shrink-0 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400">
-              <KeyRound className="w-5 h-5" />
+              <KeyRound className="w-5 h-5" aria-hidden="true" />
             </div>
             <div className="min-w-0">
               <h1 className="text-xl font-bold tracking-tight text-white">SurgRecall</h1>
-              <p className="text-xs text-slate-400">Single-user surgical guideline recall aid</p>
+              <p className="text-xs text-slate-400">Surgical guideline recall aid</p>
             </div>
           </div>
           <ThemeToggle />
         </div>
 
         <p className="text-sm text-slate-300 mb-5 leading-relaxed">
-          Enter your <code className="text-sky-300 bg-bg px-1.5 py-0.5 rounded">APP_TOKEN</code> to
-          unlock API access from this device. Stored locally in your browser.
+          Enter your personal access token to unlock this device. Your token is saved locally in this
+          browser.
         </p>
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
             <label htmlFor="app-token" className="block text-xs font-medium text-slate-300 mb-1.5">
-              Access Token (X-App-Token)
+              Access Passcode
             </label>
             <input
               id="app-token"
@@ -71,14 +71,17 @@ export function TokenGate({ onAuthenticated, initialError }: TokenGateProps) {
               autoComplete="current-password"
               value={token}
               onChange={(e) => setToken(e.target.value)}
-              placeholder="Paste APP_TOKEN..."
-              className="w-full h-12 px-3.5 rounded-xl bg-bg border border-borderSubtle text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-400 text-base"
+              placeholder="Enter access token..."
+              className="w-full h-12 px-3.5 rounded-xl bg-bg border border-borderSubtle text-slate-100 placeholder-slate-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 focus:border-sky-400 text-base"
             />
           </div>
 
           {error && (
-            <div className="flex items-start gap-2 text-xs text-rose-300 bg-rose-950/50 border border-rose-800/60 rounded-xl p-3">
-              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+            <div
+              role="alert"
+              className="flex items-start gap-2 text-xs text-rose-300 bg-rose-950/50 border border-rose-800/60 rounded-xl p-3"
+            >
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
               <span>{error}</span>
             </div>
           )}
@@ -94,7 +97,7 @@ export function TokenGate({ onAuthenticated, initialError }: TokenGateProps) {
       </div>
 
       <p className="text-center text-[11px] text-slate-500 mt-6">
-        Recall aid. Verify against the source. De-identified data only.
+        Recall aid. Verify against source guidelines. De-identified data only.
       </p>
     </div>
   );

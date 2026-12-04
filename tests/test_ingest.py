@@ -404,6 +404,134 @@ class TestOpenAIEmbeddingIndexHandling:
         assert calls == 1
         assert slept == []
 
+    def test_falls_back_to_backup_key_on_quota_and_skips_cooled_down_primary(self, monkeypatch) -> None:
+        import httpx
+        from openai import RateLimitError
+
+        created_keys: list[str] = []
+        calls_by_key: dict[str, int] = {"key-1": 0, "key-2": 0}
+        slept: list[float] = []
+
+        class FakeItem:
+            def __init__(self, index: int, embedding: list[float]) -> None:
+                self.index = index
+                self.embedding = embedding
+
+        class FakeResponse:
+            def __init__(self, n: int, marker: float) -> None:
+                self.data = [FakeItem(i, [marker + i]) for i in range(n)]
+
+        class FakeEmbeddingsAPI:
+            def __init__(self, api_key: str) -> None:
+                self.api_key = api_key
+
+            def create(self, model, input):
+                calls_by_key[self.api_key] += 1
+                if self.api_key == "key-1":
+                    req = httpx.Request("POST", "https://example.com/embeddings")
+                    resp = httpx.Response(429, request=req)
+                    raise RateLimitError(
+                        "Embed content requests per day limit exceeded. Please retry in 12h00m00s.",
+                        response=resp,
+                        body=None,
+                    )
+                return FakeResponse(len(input), 100.0)
+
+        class FakeOpenAI:
+            def __init__(self, api_key: str, **_kwargs) -> None:
+                created_keys.append(api_key)
+                self.embeddings = FakeEmbeddingsAPI(api_key)
+
+        monkeypatch.setattr("openai.OpenAI", FakeOpenAI)
+        monkeypatch.setattr("backend.ingest.time.sleep", lambda sec: slept.append(sec))
+
+        client = OpenAIEmbeddingClient(
+            api_key="key-1",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            fallback_api_keys=["key-2", "key-1"],
+        )
+        assert created_keys == ["key-1", "key-2"]
+
+        first = client.embed(["cholecystitis"], model="gemini-embedding-001")
+        second = client.embed(["appendicitis"], model="gemini-embedding-001")
+
+        assert first == [[100.0]]
+        assert second == [[100.0]]
+        # Primary was attempted once, cooled down, and skipped on the second call
+        assert calls_by_key == {"key-1": 1, "key-2": 2}
+        assert slept == []
+
+    def test_fast_fails_when_all_keys_hit_daily_quota_and_splits_when_all_hit_tpm(self, monkeypatch) -> None:
+        import httpx
+        from openai import RateLimitError
+
+        slept: list[float] = []
+        monkeypatch.setattr("backend.ingest.time.sleep", lambda sec: slept.append(sec))
+
+        class FakeItem:
+            def __init__(self, index: int, embedding: list[float]) -> None:
+                self.index = index
+                self.embedding = embedding
+
+        class FakeResponse:
+            def __init__(self, n: int) -> None:
+                self.data = [FakeItem(i, [float(i)]) for i in range(n)]
+
+        # Case 1: both keys exhausted on daily/hard quota -> zero sleep, raise RateLimitError
+        class DailyFailEmbeddings:
+            def __init__(self, api_key: str) -> None:
+                self.api_key = api_key
+
+            def create(self, model, input):
+                req = httpx.Request("POST", "https://example.com/embeddings")
+                resp = httpx.Response(429, request=req)
+                msg = (
+                    "You exceeded your current quota, please check your plan and billing details."
+                    if self.api_key == "k1"
+                    else "Embed content requests per day limit exceeded. Please retry in 8h0m0s."
+                )
+                raise RateLimitError(msg, response=resp, body=None)
+
+        class FakeDailyOpenAI:
+            def __init__(self, api_key: str, **_kwargs) -> None:
+                self.embeddings = DailyFailEmbeddings(api_key)
+
+        monkeypatch.setattr("openai.OpenAI", FakeDailyOpenAI)
+        daily_client = OpenAIEmbeddingClient(api_key="k1, k2")
+        with pytest.raises(RateLimitError):
+            daily_client.embed(["diverticulitis"], model="gemini-embedding-001")
+        assert slept == []
+
+        # Case 2: both keys hit per-minute token limit on 32-item batch -> splits to 16+16 and succeeds
+        batch_sizes: list[tuple[str, int]] = []
+
+        class TpmEmbeddings:
+            def __init__(self, api_key: str) -> None:
+                self.api_key = api_key
+
+            def create(self, model, input):
+                batch_sizes.append((self.api_key, len(input)))
+                if len(input) > 16:
+                    req = httpx.Request("POST", "https://example.com/embeddings")
+                    resp = httpx.Response(429, request=req)
+                    raise RateLimitError(
+                        "Quota exceeded for tokens per minute. Please retry in 0.1s.",
+                        response=resp,
+                        body=None,
+                    )
+                return FakeResponse(len(input))
+
+        class FakeTpmOpenAI:
+            def __init__(self, api_key: str, **_kwargs) -> None:
+                self.embeddings = TpmEmbeddings(api_key)
+
+        monkeypatch.setattr("openai.OpenAI", FakeTpmOpenAI)
+        tpm_client = OpenAIEmbeddingClient(api_key="k1", fallback_api_keys=["k2"])
+        out = tpm_client.embed([f"item-{i}" for i in range(32)], model="gemini-embedding-001")
+        assert len(out) == 32
+        assert batch_sizes[:2] == [("k1", 32), ("k2", 32)]
+        assert all(sz == 16 for _k, sz in batch_sizes[2:])
+
 
 class TestBackMatterAndCitationFiltering:
     def test_bmc_bold_font_and_citation_rejection_helpers(self) -> None:

@@ -196,7 +196,8 @@ class TestNotionParserAndImport:
         assert "HR 124 and soft abdomen" not in sleeve.markdown_content
         assert len(sleeve.prompts) == 2
         assert sleeve.prompts[0].title == "Cold-recall prompt"
-        assert "day 5 post-LSG" in sleeve.prompts[0].prompt
+        assert "Before opening this page" not in sleeve.prompts[0].prompt
+        assert sleeve.prompts[0].prompt.startswith("Day 5 post-LSG")
         assert sleeve.prompts[0].answer is not None
         assert "negative CT changes nothing" in sleeve.prompts[0].answer
         assert sleeve.prompts[1].answer is None
@@ -327,3 +328,80 @@ class TestNotionParserAndImport:
             assert srch_fallback.status_code == 200
             assert len(srch_fallback.json()["bm25_hits"]) >= 1
             assert srch_fallback.json()["vector_hits"] == []
+
+    def test_init_db_strips_existing_before_opening_lead_in(self, tmp_path: Path) -> None:
+        from backend.db import db_session, init_db
+        from backend.fsrs import new_card_state_json
+
+        db_path = tmp_path / "legacy_prompts.db"
+        init_db(db_path)
+        now_iso = "2026-11-14T12:00:00+00:00"
+        with db_session(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO illness_scripts (
+                    id, notion_url, condition, system, script_type, priority,
+                    guideline_source, status, times_tested, last_reviewed,
+                    guideline_id, page_number, summary_60s, markdown_content,
+                    prompts_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, 1, 'sum', 'md', ?, ?)
+                """,
+                (
+                    "script-legacy",
+                    "https://app.notion.com/p/legacy",
+                    "Sleeve leak",
+                    "Bariatric",
+                    "Disease script",
+                    "High-frequency",
+                    "Consensus",
+                    "Approved",
+                    json.dumps(
+                        [
+                            {
+                                "title": "Cold-recall prompt",
+                                "prompt": "Before opening this page: in a post-LSG patient on day 5 — first move?",
+                                "answer": "CT with oral contrast",
+                            },
+                            {
+                                "title": "Second prompt",
+                                "prompt": "Name four risk factors.",
+                                "answer": None,
+                            },
+                        ]
+                    ),
+                    now_iso,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO recall_cards (
+                    id, script_id, specialty, card_mode, priority_tag,
+                    base_scenario, prompt_question, target_diagnosis,
+                    management_threshold, rationale_and_citation, citations_json,
+                    status, grounded, fsrs_state_json, due_date, updated_at
+                ) VALUES (?, ?, 'Bariatric', 'cold_recall', 'High-frequency',
+                          'Sleeve leak', ?, 'Sleeve leak', 'CT', 'rat', '[]',
+                          'approved', 0, ?, ?, ?)
+                """,
+                (
+                    "card-legacy",
+                    "script-legacy",
+                    "Before opening this page: 34-year-old woman, RYGB 4 years ago.",
+                    new_card_state_json(),
+                    now_iso,
+                    now_iso,
+                ),
+            )
+
+        # Re-running init_db migrates existing rows idempotently
+        init_db(db_path)
+        with db_session(db_path) as conn:
+            prompts = json.loads(
+                conn.execute("SELECT prompts_json FROM illness_scripts WHERE id = 'script-legacy'").fetchone()[0]
+            )
+            assert prompts[0]["prompt"] == "In a post-LSG patient on day 5 — first move?"
+            assert prompts[1]["prompt"] == "Name four risk factors."
+            card_prompt = conn.execute(
+                "SELECT prompt_question FROM recall_cards WHERE id = 'card-legacy'"
+            ).fetchone()[0]
+            assert card_prompt == "34-year-old woman, RYGB 4 years ago."

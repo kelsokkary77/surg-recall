@@ -227,9 +227,97 @@ class TestApiAuthAndLifecycle:
             embedding_model="gemini-embedding-001",
             embedding_base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
             embedding_api_key="gem-key",
+            embedding_fallback_api_keys="gem-backup-1, gem-key, gem-backup-2",
         )
         assert split.effective_embedding_base_url == "https://generativelanguage.googleapis.com/v1beta/openai/"
         assert split.effective_embedding_api_key == "gem-key"
+        assert split.effective_embedding_api_keys == ("gem-key", "gem-backup-1", "gem-backup-2")
+
+    def test_get_settings_loads_embedding_fallback_api_keys_from_env(self, monkeypatch) -> None:
+        from backend.config import get_settings
+
+        monkeypatch.setenv("EMBEDDING_API_KEY", "gem-primary")
+        monkeypatch.setenv("EMBEDDING_FALLBACK_API_KEYS", "gem-fallback-1, gem-fallback-2")
+        monkeypatch.delenv("EMBEDDING_FALLBACK_API_KEY", raising=False)
+        loaded = get_settings()
+        assert loaded.effective_embedding_api_keys == ("gem-primary", "gem-fallback-1", "gem-fallback-2")
+
+        monkeypatch.setenv("EMBEDDING_FALLBACK_API_KEYS", "")
+        monkeypatch.setenv("EMBEDDING_FALLBACK_API_KEY", "gem-singular-fallback")
+        loaded_singular = get_settings()
+        assert loaded_singular.effective_embedding_api_keys == ("gem-primary", "gem-singular-fallback")
+
+    def test_app_reuses_embedding_client_with_key_fallback_across_requests(self, tmp_path: Path, monkeypatch) -> None:
+        import httpx
+        from openai import RateLimitError
+
+        calls: list[str] = []
+
+        class FakeItem:
+            def __init__(self, index: int, embedding: list[float]) -> None:
+                self.index = index
+                self.embedding = embedding
+
+        class FakeResponse:
+            data = [FakeItem(0, [1.0, 0.0, 0.0, 0.0])]
+
+        class FakeEmbeddingsAPI:
+            def __init__(self, api_key: str) -> None:
+                self.api_key = api_key
+
+            def create(self, model, input):
+                calls.append(self.api_key)
+                if self.api_key == "gem-1":
+                    req = httpx.Request("POST", "https://example.com/embeddings")
+                    resp = httpx.Response(429, request=req)
+                    raise RateLimitError(
+                        "Embed content requests per day limit exceeded. Please retry in 10h0m0s.",
+                        response=resp,
+                        body=None,
+                    )
+                return FakeResponse()
+
+        class FakeOpenAI:
+            def __init__(self, api_key: str, **_kwargs) -> None:
+                self.embeddings = FakeEmbeddingsAPI(api_key)
+
+        monkeypatch.setattr("openai.OpenAI", FakeOpenAI)
+
+        data_dir = tmp_path / "data"
+        dist_dir = tmp_path / "dist"
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        settings = Settings(
+            llm_base_url="https://api.deepseek.com/v1",
+            llm_api_key="ds-key",
+            llm_model="deepseek-flash",
+            embedding_model="gemini-embedding-001",
+            embedding_base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            embedding_api_key="gem-1",
+            embedding_fallback_api_keys="gem-2",
+            app_token="super-secret-token",
+            data_dir=data_dir,
+            frontend_dist=dist_dir,
+        )
+        app = create_app(settings_override=settings)
+        headers = {"X-App-Token": "super-secret-token"}
+
+        with TestClient(app) as client:
+            pdf_bytes = _make_sample_pdf("Acute cholecystitis management recommends early laparoscopic cholecystectomy.")
+            res1 = client.post(
+                "/api/guidelines/upload",
+                headers=headers,
+                files={"file": ("chole.pdf", pdf_bytes, "application/pdf")},
+                data={"title": "Tokyo Cholecystitis", "specialty": "HPB", "year": "2024"},
+            )
+            assert res1.status_code == 201, res1.text
+            assert res1.json()["pending_embedding_count"] == 0
+
+            res2 = client.get("/api/search", headers=headers, params={"q": "cholecystectomy"})
+            assert res2.status_code == 200, res2.text
+            assert len(res2.json()["vector_hits"]) >= 1
+
+        # First request failed over gem-1 -> gem-2; second request went straight to gem-2
+        assert calls == ["gem-1", "gem-2", "gem-2"]
 
     def test_blocks_duplicate_pdf_upload_with_409(self, test_env) -> None:
         client, _settings, _app = test_env

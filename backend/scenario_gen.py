@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
+import random
 import re
 import sqlite3
-from typing import Any, Optional, Sequence
+from typing import Any, Literal, Optional, Sequence
 import uuid
 
 from backend.config import Settings
 from backend.consult import ConsultLLMClient, call_structured_json as _call_structured_json, format_chunks_context
+from backend.db import strip_prompt_lead_in
 from backend.fsrs import FSRSCardState, new_card_state_json, preview_intervals, schedule_review
 from backend.models import (
     AnswerCheckResponse,
+    CardMCQLLMOutput,
+    CardMCQOption,
+    CardMCQResponse,
     CardMode,
     CardReviewRequest,
     CardReviewResponse,
@@ -74,6 +80,17 @@ Be direct, brief, and strictly faithful to the reference target, threshold, and 
 - critical_rule: 1 sharp takeaway sentence stating the exact threshold/action.
 
 Return ONLY JSON: {"verdict": "...", "what_you_nailed": "...", "what_you_missed": "...", "critical_rule": "..."}"""
+
+MCQ_GEN_SYSTEM_PROMPT = """You are a senior surgical board examiner turning a verified clinical recall card into ONE crisp single-best-answer (4-option) MCQ.
+
+STRICT RULES:
+1. Exactly 4 options total: exactly 1 option has is_correct: true and 3 options have is_correct: false.
+2. The single best answer MUST faithfully reflect ONLY the verified target diagnosis and management threshold/action answering the specific prompt question (never contradict or invent thresholds).
+3. All 4 options MUST be comparable in length, tone, and specificity (10 to 28 words each) so the right answer never stands out by formatting or verbosity.
+4. Make the 3 distractors realistic clinical traps/alternatives (e.g., reassuring discharge after normal scan/lactate, wrong imaging test, delayed operative escalation, or premature intervention before resuscitation).
+5. Give each option a 1-sentence explanation stating why it is the safest/correct step or why it is unsafe/incorrect.
+
+Return ONLY JSON matching: {"options": [{"text": "...", "is_correct": true|false, "explanation": "..."}, ...]}"""
 
 _PRIORITY_RANK = {
     "Personal miss": 0,
@@ -209,7 +226,9 @@ def _gather_context_chunks(
     script_row: sqlite3.Row | None = None
     extra_candidates: list[sqlite3.Row] = []
     guideline_id: str | None = req.guideline_id
-    specialty = req.system or "General Surgery"
+    requested_system = req.system.strip() if req.system else None
+    has_system_filter = bool(requested_system and requested_system.lower() != "all")
+    specialty = (requested_system if has_system_filter else None) or "General Surgery"
     priority_tag = "High-frequency"
     hits: list[SearchHit] = []
     seen_ids: set[str] = set()
@@ -229,10 +248,10 @@ def _gather_context_chunks(
             raise ValueError(f"Illness script '{req.script_id}' not found.")
     elif not guideline_id:
         # Pick highest-priority / least-tested script matching optional system filter
-        if req.system and req.system.lower() != "all":
+        if has_system_filter and requested_system:
             candidates = conn.execute(
-                "SELECT * FROM illness_scripts WHERE system = ? ORDER BY times_tested ASC, condition ASC",
-                (req.system,),
+                "SELECT * FROM illness_scripts WHERE LOWER(system) = LOWER(?) ORDER BY times_tested ASC, condition ASC",
+                (requested_system,),
             ).fetchall()
         else:
             candidates = conn.execute(
@@ -266,11 +285,39 @@ def _gather_context_chunks(
         g_row = conn.execute("SELECT * FROM guidelines WHERE id = ?", (guideline_id,)).fetchone()
         if g_row is None:
             raise ValueError(f"Guideline '{guideline_id}' not found.")
-        specialty = req.system or str(g_row["specialty"])
+        specialty = (requested_system if has_system_filter else None) or str(g_row["specialty"])
         _add_hits(_fetch_guideline_chunks(conn, guideline_id, limit=8))
 
+    if not hits and has_system_filter and requested_system and not req.script_id and not req.guideline_id:
+        # Fallback to guidelines matching the requested specialty/system when no scripts yielded chunks
+        specialty_guidelines = conn.execute(
+            "SELECT * FROM guidelines WHERE LOWER(specialty) = LOWER(?) ORDER BY created_at DESC",
+            (requested_system,),
+        ).fetchall()
+        for g_row in specialty_guidelines:
+            g_hits = _fetch_guideline_chunks(conn, str(g_row["id"]), limit=8)
+            if g_hits:
+                if guideline_id is None:
+                    guideline_id = str(g_row["id"])
+                specialty = str(g_row["specialty"])
+                _add_hits(g_hits)
+                if len(hits) >= 8:
+                    break
+
+    is_constrained_request = bool(req.script_id or req.guideline_id or has_system_filter)
     if not hits:
-        # Fallback if neither scripts nor explicit guideline matched
+        if is_constrained_request:
+            target_desc = (
+                f"illness script '{script_row['condition']}'"
+                if script_row is not None
+                else (f"guideline '{req.guideline_id}'" if req.guideline_id else f"system '{requested_system}'")
+            )
+            raise ValueError(
+                f"No grounded guideline or script chunks found for {target_desc}. "
+                "Upload a matching PDF guideline or import/re-sync Notion illness scripts first."
+            )
+
+        # Unconstrained auto/all fallback when no scripts matched at all
         fallback = conn.execute(
             """
             SELECT c.id, c.guideline_id, g.title AS guideline_title, g.specialty, g.year,
@@ -341,7 +388,7 @@ def seed_cards_from_illness_scripts(
 
         for prompt_item in prompts:
             prompt_title = str(prompt_item.get("title") or "Cold-recall prompt").strip()
-            prompt_text = str(prompt_item.get("prompt") or "").strip()
+            prompt_text = strip_prompt_lead_in(str(prompt_item.get("prompt") or ""))
             prompt_ans = (prompt_item.get("answer") or "").strip()
             if not prompt_text:
                 continue
@@ -748,6 +795,16 @@ def _fetch_chunks_for_mutation(conn: sqlite3.Connection, card_row: sqlite3.Row) 
                 seen.add(h.chunk_id)
                 hits.append(h)
 
+    if not hits:
+        topic_query = build_consult_fts_query(
+            f"{card_row['target_diagnosis']} {card_row['specialty']}"
+        )
+        if topic_query:
+            for h in bm25_search(conn, topic_query, specialty=str(card_row["specialty"]), limit=6):
+                if h.chunk_id not in seen:
+                    seen.add(h.chunk_id)
+                    hits.append(h)
+
     return hits[:8]
 
 
@@ -870,6 +927,189 @@ def evaluate_free_text_answer(
         user_prompt=user_prompt,
         model=settings.llm_model,
         temperature=0.1,
+    )
+
+
+def _summarize_option_text(text: str, max_chars: int = 210) -> str:
+    """Compact multi-line recall text into a clean single MCQ choice string."""
+    compact = re.sub(r"\s+", " ", text.strip())
+    if len(compact) <= max_chars:
+        return compact
+    trimmed = compact[: max_chars - 1].rsplit(" ", 1)[0].rstrip(".,;:")
+    return f"{trimmed}…"
+
+
+def _build_shuffled_mcq_response(
+    *,
+    card_id: str,
+    question: str,
+    raw_options: Sequence[dict[str, Any]],
+    source: str,
+    cached: bool,
+) -> CardMCQResponse:
+    shuffled = [
+        CardMCQOption(
+            text=str(opt["text"]),
+            is_correct=bool(opt["is_correct"]),
+            explanation=str(opt["explanation"]),
+        )
+        for opt in raw_options
+    ]
+    random.shuffle(shuffled)
+    correct_idx = next((idx for idx, opt in enumerate(shuffled) if opt.is_correct), 0)
+    src_literal: Literal["ai", "deck_fallback"] = "ai" if source == "ai" else "deck_fallback"
+    return CardMCQResponse(
+        card_id=card_id,
+        question=question,
+        options=shuffled,
+        correct_index=correct_idx,
+        source=src_literal,
+        cached=cached,
+    )
+
+
+def generate_card_mcq(
+    conn: sqlite3.Connection,
+    settings: Settings,
+    llm_client: Optional[ConsultLLMClient],
+    card_id: str,
+    *,
+    use_variant: bool = True,
+    force_refresh: bool = False,
+) -> CardMCQResponse:
+    """Return a shuffled 4-option MCQ for a recall card using cached AI options or deck fallback."""
+    card_row = conn.execute(
+        "SELECT * FROM recall_cards WHERE id = ? AND deleted_at IS NULL",
+        (card_id,),
+    ).fetchone()
+    if card_row is None:
+        raise ValueError(f"Recall card '{card_id}' not found.")
+
+    scenario = str(card_row["base_scenario"])
+    question = str(card_row["prompt_question"])
+    if use_variant and card_row["active_variant_json"]:
+        try:
+            variant = json.loads(card_row["active_variant_json"])
+            scenario = str(variant.get("scenario") or scenario)
+            question = str(variant.get("prompt_question") or question)
+        except json.JSONDecodeError:
+            pass
+
+    target_dx = str(card_row["target_diagnosis"])
+    mgmt = str(card_row["management_threshold"])
+    rationale = str(card_row["rationale_and_citation"] or "")
+    cache_key = hashlib.sha256(f"{scenario}\n{question}\n{mgmt}".encode("utf-8")).hexdigest()[:16]
+
+    if not force_refresh and card_row["mcq_cache_json"]:
+        try:
+            cache_obj = json.loads(card_row["mcq_cache_json"])
+            cached_opts = cache_obj.get("options") or []
+            cached_source = str(cache_obj.get("source") or "ai")
+            if (
+                cache_obj.get("key") == cache_key
+                and len(cached_opts) == 4
+                and sum(1 for o in cached_opts if bool(o.get("is_correct"))) == 1
+                and not (cached_source == "deck_fallback" and llm_client is not None)
+            ):
+                return _build_shuffled_mcq_response(
+                    card_id=card_id,
+                    question=question,
+                    raw_options=cached_opts,
+                    source=cached_source,
+                    cached=True,
+                )
+        except json.JSONDecodeError:
+            pass
+
+    raw_options: list[dict[str, Any]]
+    source: str
+    if llm_client is not None:
+        user_prompt = (
+            f"SCENARIO:\n{scenario}\n\n"
+            f"PROMPT QUESTION:\n{question}\n\n"
+            f"VERIFIED TARGET DIAGNOSIS:\n{target_dx}\n\n"
+            f"VERIFIED MANAGEMENT THRESHOLD / ACTION:\n{mgmt}\n\n"
+            f"RATIONALE & TRAPS:\n{rationale}\n\n"
+            "Generate 4 comparable board-style options (1 correct, 3 realistic distractors) directly answering PROMPT QUESTION."
+        )
+        llm_out: CardMCQLLMOutput = _call_structured_json(
+            llm_client=llm_client,
+            response_model=CardMCQLLMOutput,
+            system_prompt=MCQ_GEN_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            model=settings.llm_model,
+            temperature=0.35,
+        )
+        correct_count = sum(1 for o in llm_out.options if o.is_correct)
+        if len(llm_out.options) != 4 or correct_count != 1:
+            raise ValueError(
+                f"MCQ generator returned {len(llm_out.options)} options with {correct_count} marked correct."
+            )
+        raw_options = [
+            {
+                "text": o.text.strip(),
+                "is_correct": bool(o.is_correct),
+                "explanation": o.explanation.strip(),
+            }
+            for o in llm_out.options
+        ]
+        source = "ai"
+    else:
+        correct_text = _summarize_option_text(mgmt)
+        peer_rows = conn.execute(
+            """
+            SELECT target_diagnosis, management_threshold
+            FROM recall_cards
+            WHERE deleted_at IS NULL AND id != ?
+            ORDER BY CASE WHEN specialty = ? THEN 0 ELSE 1 END, RANDOM()
+            LIMIT 24
+            """,
+            (card_id, str(card_row["specialty"])),
+        ).fetchall()
+        distractors: list[dict[str, Any]] = []
+        seen_texts = {correct_text.lower()}
+        for peer in peer_rows:
+            cand = _summarize_option_text(str(peer["management_threshold"]))
+            if cand.lower() in seen_texts or len(cand) < 8:
+                continue
+            seen_texts.add(cand.lower())
+            distractors.append(
+                {
+                    "text": cand,
+                    "is_correct": False,
+                    "explanation": f"Belongs to {peer['target_diagnosis']}, not {target_dx}.",
+                }
+            )
+            if len(distractors) == 3:
+                break
+        if len(distractors) < 3:
+            raise ValueError(
+                "LLM_API_KEY is not configured and fewer than 3 other cards exist to build offline MCQ distractors."
+            )
+        raw_options = [
+            {
+                "text": correct_text,
+                "is_correct": True,
+                "explanation": f"Matches the verified rule for {target_dx}.",
+            },
+            *distractors,
+        ]
+        source = "deck_fallback"
+
+    conn.execute(
+        "UPDATE recall_cards SET mcq_cache_json = ? WHERE id = ?",
+        (
+            json.dumps({"key": cache_key, "source": source, "options": raw_options}, ensure_ascii=False),
+            card_id,
+        ),
+    )
+    conn.commit()
+    return _build_shuffled_mcq_response(
+        card_id=card_id,
+        question=question,
+        raw_options=raw_options,
+        source=source,
+        cached=False,
     )
 
 
@@ -1048,10 +1288,12 @@ def list_train_queue(
     filter_mode: str = "due",
     system: Optional[str] = None,
     card_mode: Optional[str] = None,
+    source: Optional[str] = None,
+    randomize: Optional[bool] = None,
     limit: int = 50,
     now: datetime | None = None,
 ) -> TrainQueueResponse:
-    """Return ordered training or deck cards with Personal miss / Mimic priority boost."""
+    """Return FSRS-scheduled training or deck cards, randomized across due cards by default."""
     ts_dt = now or datetime.now(timezone.utc)
     if ts_dt.tzinfo is None:
         ts_dt = ts_dt.replace(tzinfo=timezone.utc)
@@ -1076,20 +1318,50 @@ def list_train_queue(
         clauses.append("card_mode = ?")
         params.append(card_mode)
 
+    if source and source.lower() != "all":
+        src = source.strip()
+        src_lower = src.lower()
+        notion_guideline_subquery = "SELECT id FROM guidelines WHERE filename = ?"
+        if src_lower == "notion":
+            clauses.append(
+                f"(script_id IS NOT NULL OR card_mode = 'cold_recall' OR guideline_id IN ({notion_guideline_subquery}))"
+            )
+            params.append(NOTION_COMPILED_FILENAME)
+        elif src_lower == "guideline":
+            clauses.append(
+                f"(source_consult_id IS NULL AND card_mode != 'consult_derived' "
+                f"AND script_id IS NULL AND card_mode != 'cold_recall' "
+                f"AND (guideline_id IS NULL OR guideline_id NOT IN ({notion_guideline_subquery})))"
+            )
+            params.append(NOTION_COMPILED_FILENAME)
+        elif src_lower == "consult":
+            clauses.append("(card_mode = 'consult_derived' OR source_consult_id IS NOT NULL)")
+        elif src_lower.startswith("guideline:"):
+            gid = src.split(":", 1)[1].strip()
+            if not gid:
+                raise ValueError("Guideline source filter requires an ID after 'guideline:'.")
+            clauses.append("guideline_id = ?")
+            params.append(gid)
+        elif src_lower.startswith("script:"):
+            sid = src.split(":", 1)[1].strip()
+            if not sid:
+                raise ValueError("Script source filter requires an ID after 'script:'.")
+            clauses.append("script_id = ?")
+            params.append(sid)
+        else:
+            raise ValueError(
+                f"Unsupported source filter '{source}'. Use 'all', 'notion', 'guideline', 'consult', or 'guideline:<id>'."
+            )
+
+    use_random = (filter_mode == "due") if randomize is None else bool(randomize)
+    order_sql = "RANDOM()" if use_random else "due_date ASC, updated_at DESC"
+
     where_sql = " AND ".join(clauses)
     rows = conn.execute(
         f"""
         SELECT * FROM recall_cards
         WHERE {where_sql}
-        ORDER BY
-          CASE priority_tag
-            WHEN 'Personal miss' THEN 0
-            WHEN 'Mimic' THEN 1
-            WHEN 'High-frequency' THEN 2
-            ELSE 3
-          END,
-          due_date ASC,
-          updated_at DESC
+        ORDER BY {order_sql}
         LIMIT ?
         """,
         (*params, max(1, min(limit, 200))),

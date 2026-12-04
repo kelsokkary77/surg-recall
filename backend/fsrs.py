@@ -120,7 +120,8 @@ def _next_interval_days(stability: float) -> int:
 def _next_difficulty(d: float, rating: int) -> float:
     d0_easy = _init_difficulty(4)
     delta = -DEFAULT_W[6] * (rating - 3)
-    mean_reverted = DEFAULT_W[7] * d0_easy + (1.0 - DEFAULT_W[7]) * (d + delta)
+    damped = d + delta * (10.0 - d) / 9.0
+    mean_reverted = DEFAULT_W[7] * d0_easy + (1.0 - DEFAULT_W[7]) * damped
     return _clamp_d(mean_reverted)
 
 
@@ -139,6 +140,10 @@ def _next_recall_stability(d: float, s: float, r: float, rating: int) -> float:
     return _clamp_s(s * growth)
 
 
+def _next_short_term_stability(s: float, rating: int) -> float:
+    return _clamp_s(s * math.exp(DEFAULT_W[17] * (rating - 3 + DEFAULT_W[18])))
+
+
 def _next_forget_stability(d: float, s: float, r: float) -> float:
     new_s = (
         DEFAULT_W[11]
@@ -146,7 +151,8 @@ def _next_forget_stability(d: float, s: float, r: float) -> float:
         * (((s + 1.0) ** DEFAULT_W[13]) - 1.0)
         * math.exp((1.0 - r) * DEFAULT_W[14])
     )
-    return _clamp_s(min(s, new_s))
+    short_term_cap = _clamp_s(s / math.exp(DEFAULT_W[17] * DEFAULT_W[18]))
+    return _clamp_s(min(s, short_term_cap, new_s))
 
 
 def format_interval_label(delta: timedelta) -> str:
@@ -179,14 +185,18 @@ def schedule_review(
 
     prev = FSRSCardState.from_json(state_json)
     elapsed_days = 0
+    elapsed_days_exact = 0.0
     if prev.last_review:
         try:
             prev_dt = datetime.fromisoformat(prev.last_review)
             if prev_dt.tzinfo is None:
                 prev_dt = prev_dt.replace(tzinfo=timezone.utc)
-            elapsed_days = max(0, int((ts - prev_dt).total_seconds() // 86400))
+            elapsed_seconds = max(0.0, (ts - prev_dt).total_seconds())
+            elapsed_days_exact = elapsed_seconds / 86400.0
+            elapsed_days = int(elapsed_days_exact)
         except ValueError:
             elapsed_days = 0
+            elapsed_days_exact = 0.0
 
     reps = prev.reps + 1
     lapses = prev.lapses
@@ -212,7 +222,8 @@ def schedule_review(
             next_state_name = "review"
     elif prev.state in ("learning", "relearning"):
         d = _next_difficulty(prev.difficulty or _init_difficulty(3), rating)
-        s = max(0.2, prev.stability or _init_stability(rating))
+        base_s = max(0.2, prev.stability or _init_stability(rating))
+        s = _next_short_term_stability(base_s, rating)
         if rating == 1:
             if prev.state == "relearning":
                 lapses = prev.lapses
@@ -228,12 +239,14 @@ def schedule_review(
             due_delta = timedelta(days=sched_days)
             next_state_name = "review"
         else:
-            sched_days = max(2, _next_interval_days(_clamp_s(s * 1.5)))
+            good_s = _next_short_term_stability(base_s, 3)
+            good_days = max(1, _next_interval_days(good_s))
+            sched_days = max(2, good_days + 1, _next_interval_days(s))
             due_delta = timedelta(days=sched_days)
             next_state_name = "review"
     else:
-        # Standard memory-review card
-        r = _retrievability(float(elapsed_days), prev.stability)
+        # Standard memory-review card: use continuous elapsed_days_exact so <24h reviews grow stability
+        r = _retrievability(elapsed_days_exact, prev.stability)
         d = _next_difficulty(prev.difficulty, rating)
         if rating == 1:
             lapses = prev.lapses + 1

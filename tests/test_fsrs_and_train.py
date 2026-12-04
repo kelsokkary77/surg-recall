@@ -17,6 +17,7 @@ from backend.fsrs import FSRSCardState, new_card_state_json, preview_intervals, 
 from backend.main import create_app, get_optional_embedding_client, get_optional_llm_client
 from backend.models import (
     AnswerCheckResponse,
+    CardMCQLLMOutput,
     ConsultLLMOutput,
     ScenarioBatchLLMOutput,
     ScenarioMutateLLMOutput,
@@ -262,8 +263,8 @@ class TestFSRS5Scheduler:
 
 
 class TestTrainSeedAndQueue:
-    def test_seed_from_scripts_is_idempotent_and_ranks_personal_miss_first(self, tmp_path: Path) -> None:
-        with _client_with_scripts(tmp_path) as (client, _):
+    def test_seed_from_scripts_is_idempotent_and_queue_enforces_fsrs_and_source_filters(self, tmp_path: Path) -> None:
+        with _client_with_scripts(tmp_path) as (client, settings):
             seed1 = client.post("/api/train/seed-scripts", headers=_headers())
             assert seed1.status_code == 200, seed1.text
             body1 = seed1.json()
@@ -281,12 +282,109 @@ class TestTrainSeedAndQueue:
             assert seed2.json()["created_count"] == 0
             assert seed2.json()["skipped_existing"] == 3
 
-            queue = client.get("/api/train/queue?filter_mode=due", headers=_headers())
-            assert queue.status_code == 200
-            q_data = queue.json()
-            assert q_data["due_count"] == 3
-            assert q_data["cards"][0]["priority_tag"] == "Personal miss"
-            assert q_data["cards"][-1]["priority_tag"] == "High-frequency"
+            # Set explicit FSRS due_date values:
+            # - High-frequency earliest due (past_earliest)
+            # - One Personal miss due later (past_later) -> must NOT jump ahead of High-frequency
+            # - One Personal miss due in future (future_due) -> excluded by FSRS due_date <= now
+            now = datetime.now(timezone.utc)
+            past_earliest = (now - timedelta(hours=4)).isoformat()
+            past_later = (now - timedelta(hours=1)).isoformat()
+            future_due = (now + timedelta(days=2)).isoformat()
+            with db_session(settings.db_path) as conn:
+                conn.execute(
+                    "UPDATE recall_cards SET due_date = ? WHERE priority_tag = 'High-frequency'",
+                    (past_earliest,),
+                )
+                pm_rows = conn.execute(
+                    "SELECT id FROM recall_cards WHERE priority_tag = 'Personal miss' ORDER BY id"
+                ).fetchall()
+                assert len(pm_rows) == 2
+                due_pm_id = str(pm_rows[0]["id"])
+                future_pm_id = str(pm_rows[1]["id"])
+                conn.execute(
+                    "UPDATE recall_cards SET due_date = ? WHERE id = ?",
+                    (past_later, due_pm_id),
+                )
+                conn.execute(
+                    "UPDATE recall_cards SET due_date = ? WHERE id = ?",
+                    (future_due, future_pm_id),
+                )
+
+                # Add a non-Notion PDF guideline card and a consult_derived card (both due now)
+                pdf_gid = "pdf-guideline-1"
+                conn.execute(
+                    """
+                    INSERT INTO guidelines (
+                        id, title, specialty, year, filename, page_count, chunk_count,
+                        embedding_model, report_json, created_at
+                    ) VALUES (?, 'WSES 2020 Appendicitis', 'Colorectal', 2020, 'wses_app.pdf',
+                              5, 1, 'gemini-embedding-001', '{}', ?)
+                    """,
+                    (pdf_gid, past_earliest),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO recall_cards (
+                        id, source_consult_id, script_id, guideline_id, specialty, card_mode,
+                        priority_tag, base_scenario, prompt_question, target_diagnosis,
+                        management_threshold, rationale_and_citation, citations_json,
+                        status, grounded, fsrs_state_json, due_date, updated_at
+                    ) VALUES (?, NULL, NULL, ?, 'Colorectal', 'standard', 'High-frequency',
+                              'PDF base scenario', 'PDF prompt?', 'Appendicitis',
+                              'Appendicectomy', 'PDF rationale', '[]',
+                              'approved', 1, ?, ?, ?)
+                    """,
+                    ("card-pdf", pdf_gid, new_card_state_json(), past_later, past_later),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO recall_cards (
+                        id, source_consult_id, script_id, guideline_id, specialty, card_mode,
+                        priority_tag, base_scenario, prompt_question, target_diagnosis,
+                        management_threshold, rationale_and_citation, citations_json,
+                        status, grounded, fsrs_state_json, due_date, updated_at
+                    ) VALUES (?, NULL, NULL, NULL, 'Colorectal', 'consult_derived', 'High-frequency',
+                              'Consult scenario', 'Consult prompt?', 'Appendicitis',
+                              'Laparoscopy', 'Consult rationale', '[]',
+                              'approved', 1, ?, ?, ?)
+                    """,
+                    ("card-consult", new_card_state_json(), past_later, past_later),
+                )
+
+            # Future Personal miss is excluded by FSRS due_date <= now; deterministic order ignores priority_tag
+            det_queue = client.get("/api/train/queue?filter_mode=due&randomize=false", headers=_headers())
+            assert det_queue.status_code == 200
+            det_data = det_queue.json()
+            assert det_data["due_count"] == 4
+            assert det_data["cards"][0]["priority_tag"] == "High-frequency"
+            assert all(c["id"] != future_pm_id for c in det_data["cards"])
+
+            # Default due queue randomizes across due cards (multiple draws produce varying orders)
+            first_ids = {
+                client.get("/api/train/queue?filter_mode=due", headers=_headers()).json()["cards"][0]["id"]
+                for _ in range(25)
+            }
+            assert len(first_ids) > 1
+
+            # Source filters isolate Notion vs PDF guidelines vs specific PDF vs Consult cards
+            q_notion = client.get("/api/train/queue?filter_mode=due&source=notion", headers=_headers()).json()
+            assert q_notion["total_matching"] == 2
+            assert all(c["card_mode"] == "cold_recall" for c in q_notion["cards"])
+
+            q_pdf = client.get("/api/train/queue?filter_mode=due&source=guideline", headers=_headers()).json()
+            assert [c["id"] for c in q_pdf["cards"]] == ["card-pdf"]
+
+            q_pdf_specific = client.get(
+                f"/api/train/queue?filter_mode=due&source=guideline:{pdf_gid}",
+                headers=_headers(),
+            ).json()
+            assert [c["id"] for c in q_pdf_specific["cards"]] == ["card-pdf"]
+
+            q_consult = client.get("/api/train/queue?filter_mode=due&source=consult", headers=_headers()).json()
+            assert [c["id"] for c in q_consult["cards"]] == ["card-consult"]
+
+            bad_src = client.get("/api/train/queue?filter_mode=due&source=invalid", headers=_headers())
+            assert bad_src.status_code == 400
 
 
 class TestScenarioGeneration:
@@ -556,3 +654,128 @@ class TestConsultToTrain:
             second = client.post(f"/api/train/from-consult/{consult_id}", headers=_headers())
             assert second.status_code == 201
             assert second.json()["id"] == card["id"]
+
+
+class TestCardMCQ:
+    def test_mcq_ai_generation_caching_and_offline_fallback_upgrade(self, tmp_path: Path) -> None:
+        calls = {"mcq": 0}
+
+        def mcq_handler(schema: type[Any], _sys: str, _user: str, _model: str) -> Any:
+            assert schema is CardMCQLLMOutput
+            calls["mcq"] += 1
+            return CardMCQLLMOutput.model_validate(
+                {
+                    "options": [
+                        {
+                            "text": "Proceed directly to diagnostic laparoscopy despite normal CT and lactate.",
+                            "is_correct": True,
+                            "explanation": "Normal CT and lactate do not exclude internal hernia after RYGB.",
+                        },
+                        {
+                            "text": "Reassure and discharge with oral analgesia after normal CT abdomen.",
+                            "is_correct": False,
+                            "explanation": "Premature closure risks closed-loop strangulation.",
+                        },
+                        {
+                            "text": "Repeat contrast CT in twenty four hours if pain persists.",
+                            "is_correct": False,
+                            "explanation": "Waiting 24 hours risks bowel infarction.",
+                        },
+                        {
+                            "text": "Start outpatient PPI therapy and arrange elective gastroscopy.",
+                            "is_correct": False,
+                            "explanation": "Misses surgical mechanical obstruction.",
+                        },
+                    ]
+                }
+            )
+
+        mock_llm = _TrainMockLLM(json_handler=mcq_handler)
+        with _client_with_scripts(tmp_path, llm_mock=mock_llm) as (client, settings):
+            seed = client.post("/api/train/seed-scripts", headers=_headers())
+            assert seed.status_code == 200
+            cards = seed.json()["cards"]
+            # Ensure >= 4 distinct management_threshold peers exist for offline deck fallback
+            with db_session(settings.db_path) as conn:
+                for idx, (dx, mgmt_text) in enumerate(
+                    [
+                        ("Sigmoid volvulus", "Flexible sigmoidoscopic decompression if no peritonitis or ischaemia."),
+                        ("Boerhaave syndrome", "Immediate broad-spectrum IV antibiotics, NPO, and urgent thoracic surgical repair."),
+                        ("Mesenteric ischaemia", "Immediate CT angiography followed by endovascular or open revascularization."),
+                    ]
+                ):
+                    conn.execute(
+                        """
+                        INSERT INTO recall_cards (
+                            id, specialty, card_mode, priority_tag, base_scenario, prompt_question,
+                            target_diagnosis, management_threshold, rationale_and_citation, citations_json,
+                            status, grounded, fsrs_state_json, due_date, updated_at
+                        ) VALUES (?, 'Colorectal', 'standard', 'High-frequency', ?, 'Next step?',
+                                  ?, ?, 'Verified rationale', '[]', 'approved', 1, ?, '2026-11-14T12:00:00+00:00', '2026-11-14T12:00:00+00:00')
+                        """,
+                        (
+                            f"peer-mcq-{idx}",
+                            f"Scenario for {dx}",
+                            dx,
+                            mgmt_text,
+                            new_card_state_json(),
+                        ),
+                    )
+            target_id = cards[0]["id"]
+
+            # 1. AI MCQ generation
+            res1 = client.post(f"/api/train/cards/{target_id}/mcq", headers=_headers(), json={})
+            assert res1.status_code == 200, res1.text
+            body1 = res1.json()
+            assert body1["source"] == "ai"
+            assert body1["cached"] is False
+            assert len(body1["options"]) == 4
+            assert sum(1 for o in body1["options"] if o["is_correct"]) == 1
+            assert body1["options"][body1["correct_index"]]["is_correct"] is True
+            assert calls["mcq"] == 1
+
+            # 2. Second request uses cached options without invoking LLM
+            res2 = client.post(f"/api/train/cards/{target_id}/mcq", headers=_headers(), json={})
+            assert res2.status_code == 200
+            body2 = res2.json()
+            assert body2["cached"] is True
+            assert calls["mcq"] == 1
+            assert body2["options"][body2["correct_index"]]["is_correct"] is True
+
+            # 3. force_refresh regenerates via LLM
+            res3 = client.post(
+                f"/api/train/cards/{target_id}/mcq",
+                headers=_headers(),
+                json={"force_refresh": True},
+            )
+            assert res3.status_code == 200
+            assert res3.json()["cached"] is False
+            assert calls["mcq"] == 2
+
+            # 4. Missing card returns 404
+            missing = client.post("/api/train/cards/nonexistent/mcq", headers=_headers(), json={})
+            assert missing.status_code == 404
+
+            # 5. Offline deck_fallback works without LLM key, then upgrades when LLM returns
+            other_id = cards[2]["id"]
+            app = client.app
+            app.dependency_overrides[get_optional_llm_client] = lambda: None
+            off = client.post(f"/api/train/cards/{other_id}/mcq", headers=_headers(), json={})
+            assert off.status_code == 200, off.text
+            off_body = off.json()
+            assert off_body["source"] == "deck_fallback"
+            assert len(off_body["options"]) == 4
+            assert off_body["options"][off_body["correct_index"]]["is_correct"] is True
+
+            # Second offline call hits deck_fallback cache
+            off2 = client.post(f"/api/train/cards/{other_id}/mcq", headers=_headers(), json={})
+            assert off2.status_code == 200
+            assert off2.json()["cached"] is True
+
+            # Coming back online automatically upgrades deck_fallback to AI
+            app.dependency_overrides[get_optional_llm_client] = lambda: mock_llm
+            upgraded = client.post(f"/api/train/cards/{other_id}/mcq", headers=_headers(), json={})
+            assert upgraded.status_code == 200
+            assert upgraded.json()["source"] == "ai"
+            assert upgraded.json()["cached"] is False
+            assert calls["mcq"] == 3

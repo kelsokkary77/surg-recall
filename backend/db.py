@@ -2,10 +2,30 @@
 
 from __future__ import annotations
 
+import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+
+
+_PROMPT_LEAD_IN_RE = re.compile(
+    r"^\s*Before opening this page\s*[:\-—–]?\s*",
+    re.IGNORECASE,
+)
+
+
+def strip_prompt_lead_in(text: str) -> str:
+    """Remove Notion 'Before opening this page:' lead-in text and capitalize the clinical stem."""
+    stripped = text.strip()
+    cleaned, count = _PROMPT_LEAD_IN_RE.subn("", stripped, count=1)
+    if not count:
+        return stripped
+    cleaned = cleaned.strip()
+    if cleaned and cleaned[0].islower():
+        return cleaned[0].upper() + cleaned[1:]
+    return cleaned
 
 
 SCHEMA_SQL = """
@@ -72,6 +92,7 @@ CREATE TABLE IF NOT EXISTS recall_cards (
     citations_json TEXT NOT NULL,
     escalation_step2_json TEXT NULL,
     active_variant_json TEXT NULL,
+    mcq_cache_json TEXT NULL,
     status TEXT NOT NULL CHECK (status IN ('draft', 'approved', 'archived')),
     grounded INTEGER NOT NULL DEFAULT 0,
     mutation_count INTEGER NOT NULL DEFAULT 0,
@@ -201,6 +222,62 @@ def db_session(db_path: Path) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _strip_existing_prompt_lead_ins(conn: sqlite3.Connection) -> None:
+    """Normalize existing illness script prompts and recall cards with the Notion lead-in prefix."""
+    script_rows = conn.execute(
+        "SELECT id, prompts_json FROM illness_scripts WHERE prompts_json LIKE '%Before opening this page%'"
+    ).fetchall()
+    for row in script_rows:
+        try:
+            prompts = json.loads(row["prompts_json"] or "[]")
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(prompts, list):
+            continue
+        changed = False
+        for item in prompts:
+            if isinstance(item, dict) and isinstance(item.get("prompt"), str):
+                cleaned = strip_prompt_lead_in(item["prompt"])
+                if cleaned != item["prompt"]:
+                    item["prompt"] = cleaned
+                    changed = True
+        if changed:
+            conn.execute(
+                "UPDATE illness_scripts SET prompts_json = ? WHERE id = ?",
+                (json.dumps(prompts, ensure_ascii=False), row["id"]),
+            )
+
+    card_rows = conn.execute(
+        """
+        SELECT id, prompt_question, active_variant_json
+        FROM recall_cards
+        WHERE prompt_question LIKE '%Before opening this page%'
+           OR active_variant_json LIKE '%Before opening this page%'
+        """
+    ).fetchall()
+    for row in card_rows:
+        new_prompt = strip_prompt_lead_in(str(row["prompt_question"] or ""))
+        raw_variant = row["active_variant_json"]
+        new_variant_json = raw_variant
+        variant_changed = False
+        if raw_variant:
+            try:
+                variant = json.loads(raw_variant)
+                if isinstance(variant, dict) and isinstance(variant.get("prompt_question"), str):
+                    cleaned_var = strip_prompt_lead_in(variant["prompt_question"])
+                    if cleaned_var != variant["prompt_question"]:
+                        variant["prompt_question"] = cleaned_var
+                        new_variant_json = json.dumps(variant, ensure_ascii=False)
+                        variant_changed = True
+            except json.JSONDecodeError:
+                pass
+        if new_prompt != row["prompt_question"] or variant_changed:
+            conn.execute(
+                "UPDATE recall_cards SET prompt_question = ?, active_variant_json = ? WHERE id = ?",
+                (new_prompt, new_variant_json, row["id"]),
+            )
+
+
 def init_db(db_path: Path) -> None:
     """Initialize SQLite database schema and verify FTS5 availability."""
     with db_session(db_path) as conn:
@@ -213,6 +290,7 @@ def init_db(db_path: Path) -> None:
             ("priority_tag", "TEXT NOT NULL DEFAULT 'High-frequency'"),
             ("escalation_step2_json", "TEXT NULL"),
             ("active_variant_json", "TEXT NULL"),
+            ("mcq_cache_json", "TEXT NULL"),
         ):
             _ensure_column(conn, "recall_cards", col, ddl)
         for col, ddl in (
@@ -223,3 +301,4 @@ def init_db(db_path: Path) -> None:
             _ensure_column(conn, "review_logs", col, ddl)
         _ensure_column(conn, "case_checklists", "library_fingerprint", "TEXT NOT NULL DEFAULT ''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_recall_cards_script ON recall_cards(script_id)")
+        _strip_existing_prompt_lead_ins(conn)

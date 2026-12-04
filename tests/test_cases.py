@@ -369,7 +369,7 @@ class TestStrictChecklistVerificationAndCaching:
             assert rygb_post.json()["sections"][0]["items"][0]["critical"] is True
             assert len(llm.calls) == 3
 
-            # Adding a new Notion script updates library_fingerprint and auto-invalidates cache
+            # Adding a new Notion script marks the cached checklist stale without discarding it
             new_imp = client.post(
                 "/api/illness-scripts/import",
                 headers=_headers(),
@@ -394,10 +394,38 @@ If severe hepatocystic inflammation prevents achieving the critical view of safe
             )
             assert new_imp.status_code == 201
 
+            dir_after_import = {
+                c["id"]: c for c in client.get("/api/cases", headers=_headers()).json()["cases"]
+            }
+            assert dir_after_import["case-cholecystectomy"]["has_preop_cache"] is True
+            assert dir_after_import["case-cholecystectomy"]["preop_cache_stale"] is True
+            assert dir_after_import["case-rygb"]["has_postop_cache"] is True
+            assert dir_after_import["case-rygb"]["postop_cache_stale"] is True
+
             after_import = client.get("/api/cases/case-cholecystectomy/checklist?phase=preop", headers=_headers())
             assert after_import.status_code == 200
-            assert after_import.json()["cached"] is False
+            after_body = after_import.json()
+            assert after_body["cached"] is True
+            assert after_body["cache_stale"] is True
+            assert after_body["sections"] == body["sections"]
+            assert len(llm.calls) == 3
+
+            # Explicit refresh=true regenerates against updated library and clears stale flag
+            regenerated = client.get(
+                "/api/cases/case-cholecystectomy/checklist?phase=preop&refresh=true",
+                headers=_headers(),
+            )
+            assert regenerated.status_code == 200
+            regen_body = regenerated.json()
+            assert regen_body["cached"] is False
+            assert regen_body["cache_stale"] is False
             assert len(llm.calls) == 4
+
+            dir_after_refresh = {
+                c["id"]: c for c in client.get("/api/cases", headers=_headers()).json()["cases"]
+            }
+            assert dir_after_refresh["case-cholecystectomy"]["has_preop_cache"] is True
+            assert dir_after_refresh["case-cholecystectomy"]["preop_cache_stale"] is False
 
 
 class TestCasesInsufficientEvidenceAndErrors:

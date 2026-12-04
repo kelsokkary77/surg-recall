@@ -3,13 +3,22 @@
 @tailwind utilities;
 
 :root {
-  color-scheme: dark;
+  color-scheme: light dark;
+  interpolate-size: allow-keywords;
   --color-bg: 9 13 20;
   --color-surface: 17 24 36;
   --color-surface-elevated: 24 34 51;
   --color-border-subtle: 37 50 72;
   --color-accent: 56 189 248;
-  --color-accent-bright: 125 211 252;
+  --scrollbar-thumb: #334155;
+  --scrollbar-track: #090d14;
+  accent-color: rgb(var(--color-accent));
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+html.dark {
+  color-scheme: dark;
 }
 
 html.light {
@@ -19,7 +28,30 @@ html.light {
   --color-surface-elevated: 238 243 249;
   --color-border-subtle: 203 213 225;
   --color-accent: 2 132 199;
-  --color-accent-bright: 3 105 161;
+  --scrollbar-thumb: #94a3b8;
+  --scrollbar-track: #e2e8f0;
+}
+
+@layer base {
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [role="button"]:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid rgb(var(--color-accent));
+    outline-offset: 2px;
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  :root {
+    --scrollbar-thumb: light-dark(#94a3b8, #334155);
+    --scrollbar-track: light-dark(#e2e8f0, #090d14);
+    accent-color: light-dark(#0284c7, #38bdf8);
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  }
 }
 
 html,
@@ -27,6 +59,27 @@ body,
 #root {
   height: 100%;
   background-color: rgb(var(--color-bg));
+}
+
+body {
+  overflow-wrap: anywhere;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+p,
+li {
+  text-wrap: pretty;
+}
+
+img,
+video {
+  max-inline-size: 100%;
+  block-size: auto;
 }
 
 /* Light-mode contrast adjustments for utility shades authored against dark cards. */
@@ -39,15 +92,18 @@ html.light .bg-rose-600.text-white {
   color: #ffffff;
 }
 
-html.light .text-slate-100 {
+html.light .text-slate-100,
+html.light .hover\:text-slate-100:hover {
   color: #0f172a;
 }
 
-html.light .text-slate-200 {
+html.light .text-slate-200,
+html.light .hover\:text-slate-200:hover {
   color: #1e293b;
 }
 
-html.light .text-slate-300 {
+html.light .text-slate-300,
+html.light .hover\:text-slate-300:hover {
   color: #334155;
 }
 
@@ -127,6 +183,7 @@ html.light.selection\:text-sky-100::selection {
   color: #0c4a6e;
 }
 
+html.light .text-emerald-50,
 html.light .text-emerald-100,
 html.light .text-emerald-200,
 html.light .text-emerald-300 {
@@ -151,6 +208,7 @@ html.light .text-amber-400 {
   color: #b45309;
 }
 
+html.light .text-rose-50,
 html.light .text-rose-100,
 html.light .text-rose-200,
 html.light .text-rose-300,
@@ -181,4 +239,75 @@ html.light .text-purple-300 {
 
 .safe-bottom {
   padding-bottom: env(safe-area-inset-bottom);
+}
+
+/* Native <dialog> modal layout & scroll containment without mutating body overflow */
+dialog.inspector-dialog {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  max-width: none;
+  max-height: none;
+  width: 100%;
+  height: 100dvh;
+  background: rgb(var(--color-bg) / 0.96);
+  color: inherit;
+}
+
+dialog.inspector-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.inspector-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.inspector-dialog::backdrop {
+  background: rgb(var(--color-bg) / 0.8);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Auto-sizing textareas with stable inline width and bounded vertical growth */
+textarea.auto-grow {
+  field-sizing: content;
+  height: auto;
+  width: 100%;
+  min-block-size: 3lh;
+  max-block-size: 12lh;
+}
+
+/* Smooth intrinsic height transitions for collapsible panels */
+.collapsible-panel {
+  block-size: 0;
+  overflow: hidden;
+  transition: block-size 0.24s ease-out;
+}
+
+.collapsible-panel[data-open="true"] {
+  block-size: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .collapsible-panel {
+    transition: none !important;
+  }
+}
+
+@supports not (scrollbar-color: auto) {
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
 }

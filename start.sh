@@ -88,11 +88,17 @@ if [ ! -d "frontend/dist" ] || [ "$REBUILD" = true ]; then
   popd >/dev/null
 fi
 
-# 6. Load .env (preserving already-exported variables) and launch Uvicorn
-set -a
-# shellcheck disable=SC1091
-source .env
-set +a
+# 6. Resolve HOST and PORT from existing environment or .env safely without bash `source`
+# (which clobbers pre-exported variables and breaks on unquoted spaces/special characters;
+# backend/config.py loads remaining .env settings via pydantic-settings/python-dotenv with override=False).
+if [ -f ".env" ]; then
+  if [ -z "${HOST:-}" ]; then
+    HOST="$(.venv/bin/python -c 'from dotenv import dotenv_values; print((dotenv_values(".env").get("HOST") or "").strip())')"
+  fi
+  if [ -z "${PORT:-}" ]; then
+    PORT="$(.venv/bin/python -c 'from dotenv import dotenv_values; print((dotenv_values(".env").get("PORT") or "").strip())')"
+  fi
+fi
 
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"

@@ -4,8 +4,9 @@
     <meta charset="UTF-8" />
     <meta
       name="viewport"
-      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
     />
+    <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#090d14" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -17,7 +18,8 @@
       (function () {
         try {
           var saved = localStorage.getItem("surgrecall.theme");
-          var theme = saved === "light" ? "light" : "dark";
+          var prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+          var theme = saved === "light" ? "light" : saved === "system" ? (prefersLight ? "light" : "dark") : "dark";
           var root = document.documentElement;
           root.classList.remove("dark", "light");
           root.classList.add(theme);

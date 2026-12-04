@@ -13,7 +13,7 @@ Personal, single-user, mobile-first PWA for a practicing general and laparoscopi
 
 1. Copy `.env.example` to `.env` (or let `./start.sh` create it with a random `APP_TOKEN`) and set:
    - `LLM_API_KEY` (and `LLM_BASE_URL`, `LLM_MODEL`, `EMBEDDING_MODEL` for OpenAI, Gemini, or DeepSeek)
-   - Optional `EMBEDDING_BASE_URL` and `EMBEDDING_API_KEY` if your chat LLM provider doesn't host embeddings (for example: DeepSeek `deepseek-flash` for chat + Gemini `gemini-embedding-001` for embeddings)
+   - Optional `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, and `EMBEDDING_FALLBACK_API_KEYS` if your chat LLM provider doesn't host embeddings or you want automatic backup keys on quota limits (for example: DeepSeek `deepseek-flash` for chat + Gemini `gemini-embedding-001` for embeddings)
    - `APP_TOKEN` (required in `X-App-Token` on every `/api/*` request)
 2. Start the app:
    ```bash

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
   ChevronLeft,
@@ -12,10 +12,12 @@ import {
 } from "lucide-react";
 import { addManualNote, fetchPageImageUrl, fetchPageInspect } from "../api";
 import type { GuidelineSummary, PageInspectResponse } from "../types";
+import { HighlightText } from "./HighlightText";
 
 interface PageInspectorProps {
   guideline: GuidelineSummary;
   initialPage?: number;
+  highlightTerms?: string[];
   onClose: () => void;
   onNoteAdded: () => void;
 }
@@ -33,7 +35,14 @@ const KIND_STYLES: Record<string, string> = {
   figure_summary: "bg-violet-500/15 text-violet-300 border-violet-500/40"
 };
 
-export function PageInspector({ guideline, initialPage, onClose, onNoteAdded }: PageInspectorProps) {
+export function PageInspector({
+  guideline,
+  initialPage,
+  highlightTerms = [],
+  onClose,
+  onNoteAdded
+}: PageInspectorProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const [pageNumber, setPageNumber] = useState<number>(initialPage ?? 1);
   const [data, setData] = useState<PageInspectResponse | null>(null);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
@@ -103,9 +112,15 @@ export function PageInspector({ guideline, initialPage, onClose, onNoteAdded }: 
     setNoteMessage(null);
     setError(null);
     try {
-      await addManualNote(guideline.id, pageNumber, trimmed);
+      const res = await addManualNote(guideline.id, pageNumber, trimmed);
       setNoteText("");
-      setNoteMessage("Note embedded and indexed.");
+      if (res.embedded === false) {
+        setNoteMessage(
+          res.warning || "Note saved for BM25 keyword search (vector embedding pending)."
+        );
+      } else {
+        setNoteMessage("Note embedded and indexed.");
+      }
       const refreshed = await fetchPageInspect(guideline.id, pageNumber);
       setData(refreshed);
       onNoteAdded();
@@ -116,12 +131,37 @@ export function PageInspector({ guideline, initialPage, onClose, onNoteAdded }: 
     }
   }
 
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog || dialog.open) return;
+    dialog.showModal();
+    return () => {
+      if (dialog.open) {
+        dialog.close();
+      }
+    };
+  }, []);
+
+  function handleDialogClose() {
+    const dialog = dialogRef.current;
+    if (dialog) {
+      dialog.returnValue = "";
+    }
+    onClose();
+  }
+
   return (
-    <div className="fixed inset-0 z-50 bg-bg/95 backdrop-blur-sm flex flex-col safe-top safe-bottom">
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="page-inspector-title"
+      onClose={handleDialogClose}
+      className="inspector-dialog"
+    >
+      <div className="flex-1 min-h-0 flex flex-col safe-top safe-bottom">
       {/* Top Bar */}
       <header className="shrink-0 bg-surface border-b border-borderSubtle px-4 py-3 flex items-center justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="text-sm sm:text-base font-bold text-white truncate">
+          <h2 id="page-inspector-title" className="text-sm sm:text-base font-bold text-white truncate">
             {guideline.title}
           </h2>
           <p className="text-xs text-slate-400">
@@ -131,11 +171,11 @@ export function PageInspector({ guideline, initialPage, onClose, onNoteAdded }: 
 
         <button
           type="button"
-          onClick={onClose}
+          onClick={() => dialogRef.current?.close()}
           aria-label="Close inspector"
           className="h-10 w-10 rounded-xl bg-surfaceElevated border border-borderSubtle flex items-center justify-center text-slate-200 hover:text-white shrink-0"
         >
-          <X className="w-5 h-5" />
+          <X className="w-5 h-5" aria-hidden="true" />
         </button>
       </header>
 
@@ -297,14 +337,14 @@ export function PageInspector({ guideline, initialPage, onClose, onNoteAdded }: 
                   value={noteText}
                   onChange={(e) => setNoteText(e.target.value)}
                   placeholder="Type flowchart steps or figure thresholds that PDF extraction could not read..."
-                  className="w-full rounded-xl bg-bg border border-borderSubtle px-3 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                  className="auto-grow w-full rounded-xl bg-bg border border-borderSubtle px-3 py-2.5 text-base sm:text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 focus:border-sky-400"
                 />
                 <div className="flex items-center justify-between gap-3">
                   {noteMessage ? (
                     <span className="text-xs text-emerald-300">{noteMessage}</span>
                   ) : (
                     <span className="text-[11px] text-slate-500">
-                      Stored as kind=&apos;manual_note&apos;, embedded &amp; FTS-indexed
+                      Saved and indexed with this page for future consults and training.
                     </span>
                   )}
                   <button
@@ -359,18 +399,25 @@ export function PageInspector({ guideline, initialPage, onClose, onNoteAdded }: 
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-xs font-semibold text-sky-300 truncate max-w-[75%]">
-                              {chunk.section_header || "(No section header)"}
+                              <HighlightText
+                                text={chunk.section_header || "(No section header)"}
+                                terms={highlightTerms}
+                              />
                             </span>
                             <span
                               className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
                                 KIND_STYLES[chunk.kind] ?? KIND_STYLES.text
                               }`}
                             >
-                              {chunk.kind}
+                              {chunk.kind === "manual_note"
+                                ? "your note"
+                                : chunk.kind === "figure_summary"
+                                  ? "figure"
+                                  : chunk.kind}
                             </span>
                           </div>
                           <pre className="whitespace-pre-wrap font-sans text-xs sm:text-sm text-slate-200 leading-relaxed">
-                            {chunk.content}
+                            <HighlightText text={chunk.content} terms={highlightTerms} />
                           </pre>
                         </article>
                       ))}
@@ -383,7 +430,10 @@ export function PageInspector({ guideline, initialPage, onClose, onNoteAdded }: 
                   )
                 ) : (
                   <pre className="whitespace-pre-wrap font-sans text-xs sm:text-sm text-slate-200 bg-bg border border-borderSubtle rounded-xl p-3 leading-relaxed max-h-[55vh] overflow-y-auto">
-                    {data?.text || "(No extractable text on this page)"}
+                    <HighlightText
+                      text={data?.text || "(No extractable text on this page)"}
+                      terms={highlightTerms}
+                    />
                   </pre>
                 )}
               </div>
@@ -391,6 +441,7 @@ export function PageInspector({ guideline, initialPage, onClose, onNoteAdded }: 
           )}
         </div>
       </div>
-    </div>
+      </div>
+    </dialog>
   );
 }

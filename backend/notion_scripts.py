@@ -19,7 +19,7 @@ import numpy as np
 import pymupdf
 
 from backend.config import Settings, get_settings
-from backend.db import db_session, init_db
+from backend.db import db_session, init_db, strip_prompt_lead_in
 from backend.ingest import (
     EmbeddingClient,
     OpenAIEmbeddingClient,
@@ -221,6 +221,10 @@ def _extract_prompt_blocks(prompt_markdown: str) -> list[IllnessScriptPrompt]:
         else:
             question_part = body
             answer_part = None
+
+        question_part = strip_prompt_lead_in(question_part)
+        if not question_part:
+            continue
 
         prompts.append(
             IllnessScriptPrompt(
@@ -546,11 +550,24 @@ def _render_script_pdf(script: ParsedNotionScript) -> tuple[pymupdf.Document, di
     return doc_part, local_pages
 
 
+def _deterministic_notion_chunk_id(
+    script_id: str,
+    section_header: str,
+    section_occurrence: int,
+    chunk_index: int,
+) -> str:
+    """Return a stable UUID5 so Notion re-imports preserve existing chunk citation links."""
+    key = f"surg-recall:notion-chunk:{script_id}:{section_header}:{section_occurrence}:{chunk_index}"
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, key))
+
+
 def _chunk_section(
     condition: str,
     section: ParsedSection,
     page_number: int,
     max_words: int = 340,
+    script_id: str | None = None,
+    section_occurrence: int = 0,
 ) -> list[_DraftNotionChunk]:
     """Split oversized sections cleanly on paragraph boundaries while keeping concise sections whole."""
     clean_title = _strip_all_emojis(section.title)
@@ -564,12 +581,17 @@ def _chunk_section(
     current_parts: list[str] = []
     current_words = 0
 
+    def _next_id(chunk_idx: int) -> str:
+        if script_id:
+            return _deterministic_notion_chunk_id(script_id, section_header, section_occurrence, chunk_idx)
+        return str(uuid.uuid4())
+
     for para in paragraphs:
         pw = len(para.split())
         if current_parts and current_words + pw > max_words:
             chunks.append(
                 _DraftNotionChunk(
-                    id=str(uuid.uuid4()),
+                    id=_next_id(len(chunks)),
                     page_number=page_number,
                     section_header=section_header,
                     content="\n\n".join(current_parts),
@@ -584,7 +606,7 @@ def _chunk_section(
     if current_parts:
         chunks.append(
             _DraftNotionChunk(
-                id=str(uuid.uuid4()),
+                id=_next_id(len(chunks)),
                 page_number=page_number,
                 section_header=section_header,
                 content="\n\n".join(current_parts),
@@ -670,9 +692,21 @@ def import_notion_illness_scripts(
             try:
                 start_page = current_offset + 1
                 script_start_pages[script.id] = start_page
+                title_counts: dict[str, int] = {}
                 for sec_idx, sec in enumerate(script.sections):
                     target_page = current_offset + local_pages.get(sec_idx, 1)
-                    draft_chunks.extend(_chunk_section(script.condition, sec, target_page))
+                    clean_sec_title = _strip_all_emojis(sec.title)
+                    occ = title_counts.get(clean_sec_title, 0)
+                    title_counts[clean_sec_title] = occ + 1
+                    draft_chunks.extend(
+                        _chunk_section(
+                            script.condition,
+                            sec,
+                            target_page,
+                            script_id=script.id,
+                            section_occurrence=occ,
+                        )
+                    )
                 master_doc.insert_pdf(doc_part)
                 current_offset += len(doc_part)
             finally:
@@ -965,10 +999,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     init_db(settings.db_path)
 
     embedding_client: EmbeddingClient | None = None
-    if not args.no_embed and settings.embedding_api_key:
+    if not args.no_embed and settings.effective_embedding_api_keys:
         embedding_client = OpenAIEmbeddingClient(
-            api_key=settings.embedding_api_key,
-            base_url=settings.embedding_base_url,
+            api_key=settings.effective_embedding_api_keys,
+            base_url=settings.effective_embedding_base_url or None,
         )
 
     with db_session(settings.db_path) as conn:

@@ -4,8 +4,6 @@ import {
   BookOpen,
   BookmarkPlus,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   ClipboardList,
   Loader2,
   Send,
@@ -15,6 +13,7 @@ import {
 } from "lucide-react";
 import { createCardFromConsult, fetchGuidelines, runConsult } from "../api";
 import type { ConsultResponse, GuidelineSummary, VerifiedCitation } from "../types";
+import { CollapsibleSection } from "./CollapsibleSection";
 
 const VIGNETTE_CHIPS: Array<{ label: string; insert: string }> = [
   { label: "POD #", insert: "POD #" },
@@ -93,7 +92,13 @@ function UngroundedBadge() {
   );
 }
 
-export function ConsultTab({ onCardCreated }: { onCardCreated?: () => void } = {}) {
+export function ConsultTab({
+  onCardCreated,
+  guidelinesVersion = 0
+}: {
+  onCardCreated?: () => void;
+  guidelinesVersion?: number;
+} = {}) {
   const [guidelines, setGuidelines] = useState<GuidelineSummary[]>([]);
   const [vignette, setVignette] = useState("");
   const [specialtyFilter, setSpecialtyFilter] = useState("all");
@@ -103,6 +108,7 @@ export function ConsultTab({ onCardCreated }: { onCardCreated?: () => void } = {
   const [result, setResult] = useState<ConsultResponse | null>(null);
   const [citationsOpen, setCitationsOpen] = useState(false);
   const [chunksOpen, setChunksOpen] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [savingToTrain, setSavingToTrain] = useState(false);
   const [savedCardId, setSavedCardId] = useState<string | null>(null);
   const [saveTrainError, setSaveTrainError] = useState<string | null>(null);
@@ -111,6 +117,7 @@ export function ConsultTab({ onCardCreated }: { onCardCreated?: () => void } = {
     setSavingToTrain(false);
     setSavedCardId(null);
     setSaveTrainError(null);
+    setDiagnosticsOpen(false);
   }, [result?.consult_id]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -121,7 +128,7 @@ export function ConsultTab({ onCardCreated }: { onCardCreated?: () => void } = {
       .catch(() => {
         // Ignore; specialty filter falls back to All
       });
-  }, []);
+  }, [guidelinesVersion]);
 
   const specialties = useMemo(() => {
     const unique = Array.from(new Set(guidelines.map((g) => g.specialty))).sort();
@@ -255,52 +262,48 @@ export function ConsultTab({ onCardCreated }: { onCardCreated?: () => void } = {
           </span>
         </div>
 
-        {/* Specialty Pills */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setSpecialtyFilter("all")}
-            className={`h-8 px-3 rounded-full text-xs font-medium border transition-colors ${
-              specialtyFilter === "all"
-                ? "bg-sky-500 text-slate-950 border-sky-400 font-semibold"
-                : "bg-bg text-slate-300 border-borderSubtle hover:border-slate-500"
-            }`}
-          >
-            All specialties
-          </button>
-          {specialties.map((spec) => (
-            <button
-              key={spec}
-              type="button"
-              onClick={() => setSpecialtyFilter(spec)}
-              className={`h-8 px-3 rounded-full text-xs font-medium border transition-colors ${
-                specialtyFilter === spec
-                  ? "bg-sky-500 text-slate-950 border-sky-400 font-semibold"
-                  : "bg-bg text-slate-300 border-borderSubtle hover:border-slate-500"
-              }`}
+        {/* Specialty Filter & Quick Parameter Chips */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2">
+            <label htmlFor="consult-specialty" className="text-xs font-medium text-slate-400 shrink-0">
+              Specialty
+            </label>
+            <select
+              id="consult-specialty"
+              value={specialtyFilter}
+              onChange={(e) => setSpecialtyFilter(e.target.value)}
+              className="h-9 px-3 rounded-xl bg-bg border border-borderSubtle text-xs font-medium text-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 focus:border-sky-400"
             >
-              {spec}
-            </button>
-          ))}
-        </div>
+              <option value="all">All specialties</option>
+              {specialties.map((spec) => (
+                <option key={spec} value={spec}>
+                  {spec}
+                </option>
+              ))}
+            </select>
+          </div>
 
-        {/* Parameter Quick Chips */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] text-slate-400 mr-1">Insert:</span>
-          {VIGNETTE_CHIPS.map((chip) => (
-            <button
-              key={chip.label}
-              type="button"
-              onClick={() => handleInsertChip(chip.insert)}
-              className="h-7 px-2.5 rounded-lg bg-surfaceElevated hover:bg-slate-700/80 border border-borderSubtle text-xs text-sky-300 font-mono"
-            >
-              + {chip.label}
-            </button>
-          ))}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-slate-400 mr-0.5">Quick insert:</span>
+            {VIGNETTE_CHIPS.map((chip) => (
+              <button
+                key={chip.label}
+                type="button"
+                onClick={() => handleInsertChip(chip.insert)}
+                className="min-h-[34px] sm:min-h-[30px] px-2.5 rounded-lg bg-surfaceElevated hover:bg-slate-700/80 border border-borderSubtle text-xs text-sky-300 font-mono"
+              >
+                + {chip.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-3">
+          <label htmlFor="consult-vignette" className="sr-only">
+            Clinical vignette
+          </label>
           <textarea
+            id="consult-vignette"
             ref={textareaRef}
             rows={4}
             value={vignette}
@@ -309,7 +312,7 @@ export function ConsultTab({ onCardCreated }: { onCardCreated?: () => void } = {
               if (piiWarnings.length > 0) setPiiWarnings([]);
             }}
             placeholder="Age decade/sex, POD #, HR, BP, WBC, Lactate, exam & imaging findings (no names, IDs, dates, phones, or emails)..."
-            className="w-full rounded-xl bg-bg border border-borderSubtle px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-sky-400 leading-relaxed"
+            className="auto-grow w-full rounded-xl bg-bg border border-borderSubtle px-3.5 py-2.5 text-base sm:text-sm text-white placeholder-slate-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/80 focus:border-sky-400 leading-relaxed"
           />
 
           {/* Identifiable Data Warning Modal/Banner */}
@@ -408,81 +411,101 @@ export function ConsultTab({ onCardCreated }: { onCardCreated?: () => void } = {
           )}
 
           {/* Verification Summary Line */}
-          <div className="bg-surface border border-borderSubtle rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex flex-wrap items-center gap-2">
-              {result.verification.citations_verified > 0 ? (
-                <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                  {result.verification.citations_verified}/{result.verification.citations_returned}{" "}
-                  citations verified
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1.5 font-semibold text-amber-300">
-                  <AlertTriangle className="w-4 h-4 text-amber-400" />
-                  {result.verification.citations_verified}/{result.verification.citations_returned}{" "}
-                  citations verified
-                </span>
-              )}
-              {result.verification.items_ungrounded > 0 && (
-                <span className="px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 border border-slate-700">
-                  {result.verification.items_ungrounded} ungrounded item
-                  {result.verification.items_ungrounded === 1 ? "" : "s"}
-                </span>
-              )}
-              {result.llm_skipped && (
-                <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/35">
-                  LLM skipped (retrieval floor)
-                </span>
-              )}
-            </div>
-            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-400">
-              {result.active_llm_model && !result.llm_skipped && (
-                <span>LLM {result.active_llm_model}</span>
-              )}
-              {result.best_cosine !== null && (
-                <span>
-                  best cosine {result.best_cosine.toFixed(3)} / floor {result.min_cosine.toFixed(2)}
-                </span>
-              )}
-              {!result.llm_skipped && result.consult_id && (
-                <button
-                  type="button"
-                  disabled={savingToTrain || Boolean(savedCardId)}
-                  onClick={async () => {
-                    setSavingToTrain(true);
-                    setSaveTrainError(null);
-                    try {
-                      const card = await createCardFromConsult(result.consult_id);
-                      setSavedCardId(card.id);
-                      onCardCreated?.();
-                    } catch (err) {
-                      setSaveTrainError(
-                        err instanceof Error ? err.message : "Failed to save card to Train."
-                      );
-                    } finally {
-                      setSavingToTrain(false);
+          <div className="bg-surface border border-borderSubtle rounded-2xl px-4 py-3 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {result.verification.citations_verified > 0 ? (
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                    {result.verification.citations_verified}/{result.verification.citations_returned}{" "}
+                    citations verified
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-amber-300">
+                    <AlertTriangle className="w-4 h-4 text-amber-400" aria-hidden="true" />
+                    {result.verification.citations_verified}/{result.verification.citations_returned}{" "}
+                    citations verified
+                  </span>
+                )}
+                {result.verification.items_ungrounded > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 border border-slate-700">
+                    {result.verification.items_ungrounded} ungrounded item
+                    {result.verification.items_ungrounded === 1 ? "" : "s"}
+                  </span>
+                )}
+                {result.llm_skipped && (
+                  <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/35">
+                    Low guideline match — verify source pages
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {(result.active_llm_model || result.best_cosine !== null) && (
+                  <button
+                    type="button"
+                    aria-expanded={diagnosticsOpen}
+                    onClick={() => setDiagnosticsOpen((v) => !v)}
+                    className="px-2.5 py-1 rounded-lg bg-bg hover:bg-surfaceElevated border border-borderSubtle text-[11px] font-medium text-slate-300 transition-colors"
+                  >
+                    {diagnosticsOpen ? "Hide Diagnostics" : "Diagnostics"}
+                  </button>
+                )}
+                {!result.llm_skipped && result.consult_id && (
+                  <button
+                    type="button"
+                    disabled={savingToTrain || Boolean(savedCardId)}
+                    onClick={async () => {
+                      setSavingToTrain(true);
+                      setSaveTrainError(null);
+                      try {
+                        const card = await createCardFromConsult(result.consult_id);
+                        setSavedCardId(card.id);
+                        onCardCreated?.();
+                      } catch (err) {
+                        setSaveTrainError(
+                          err instanceof Error ? err.message : "Failed to save card to Train."
+                        );
+                      } finally {
+                        setSavingToTrain(false);
+                      }
+                    }}
+                    className={
+                      savedCardId
+                        ? "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-semibold text-xs"
+                        : "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 font-semibold text-xs transition disabled:opacity-60"
                     }
-                  }}
-                  className={
-                    savedCardId
-                      ? "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-sans font-semibold text-xs"
-                      : "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 font-sans font-semibold text-xs transition disabled:opacity-60"
-                  }
-                >
-                  {savingToTrain ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : savedCardId ? (
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                  ) : (
-                    <BookmarkPlus className="w-3.5 h-3.5" />
-                  )}
-                  {savedCardId ? "Saved to Train" : savingToTrain ? "Saving..." : "Save to Train"}
-                </button>
-              )}
-              {saveTrainError && (
-                <span className="text-rose-300 font-sans text-xs">{saveTrainError}</span>
-              )}
+                  >
+                    {savingToTrain ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : savedCardId ? (
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                    ) : (
+                      <BookmarkPlus className="w-3.5 h-3.5" />
+                    )}
+                    {savedCardId ? "Saved to Train" : savingToTrain ? "Saving..." : "Save to Train"}
+                  </button>
+                )}
+                {saveTrainError && (
+                  <span className="text-rose-300 text-xs">{saveTrainError}</span>
+                )}
+              </div>
             </div>
+
+            {diagnosticsOpen && (
+              <div className="pt-2 border-t border-borderSubtle flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-slate-400">
+                {result.active_llm_model && (
+                  <span>
+                    Model: {result.llm_skipped ? "Skipped (below retrieval floor)" : result.active_llm_model}
+                  </span>
+                )}
+                {result.best_cosine !== null && (
+                  <span>
+                    Top similarity: {result.best_cosine.toFixed(3)} (floor {result.min_cosine.toFixed(2)})
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           {result.retrieval_warning && (
@@ -572,8 +595,8 @@ export function ConsultTab({ onCardCreated }: { onCardCreated?: () => void } = {
                       <div className="font-semibold text-sm text-white">{item.test}</div>
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
-                          title={priorityTooltip(item.priority)}
-                          className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border cursor-help ${priorityBadgeClass(
+                          aria-label={priorityTooltip(item.priority)}
+                          className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border ${priorityBadgeClass(
                             item.priority
                           )}`}
                         >
@@ -663,136 +686,112 @@ export function ConsultTab({ onCardCreated }: { onCardCreated?: () => void } = {
           )}
 
           {/* Collapsible Verified Citations */}
-          <section className="bg-surface border border-borderSubtle rounded-2xl overflow-hidden">
-            <button
-              type="button"
-              onClick={() => setCitationsOpen((v) => !v)}
-              aria-expanded={citationsOpen}
-              className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-surfaceElevated/40 transition-colors"
-            >
-              <div className="flex items-center gap-2 text-sm font-bold text-white">
-                {citationsOpen ? (
-                  <ChevronDown className="w-4 h-4 text-slate-400" />
-                ) : (
-                  <ChevronRight className="w-4 h-4 text-slate-400" />
-                )}
+          <CollapsibleSection
+            open={citationsOpen}
+            onToggle={() => setCitationsOpen((v) => !v)}
+            title={
+              <>
                 <span>Verified Citations ({result.citations.length})</span>
                 {result.citations.length > 0 && (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                 )}
-              </div>
-              <span className="text-xs text-slate-400">
-                {citationsOpen ? "Hide excerpts" : "Show title, page & excerpt"}
-              </span>
-            </button>
-
-            {citationsOpen && (
-              <div className="px-4 pb-4 space-y-2.5 border-t border-borderSubtle pt-3">
-                {result.citations.length === 0 ? (
-                  <p className="text-xs text-slate-400">
-                    No citations survived verification for this consult.
-                  </p>
-                ) : (
-                  result.citations.map((cit, idx) => (
-                    <article
-                      key={`${cit.chunk_id}-${idx}`}
-                      className="rounded-xl bg-bg border border-emerald-500/30 p-3 space-y-1.5"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                          <span>{cit.guideline_title}</span>
-                          <span className="text-sky-300">• p.{cit.page_number}</span>
-                          {cit.section && (
-                            <span className="text-slate-400 font-normal">• {cit.section}</span>
-                          )}
-                        </div>
-                        {cit.is_manual_note && (
-                          <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/35">
-                            (your note)
-                          </span>
-                        )}
-                      </div>
-                      <blockquote className="text-xs text-slate-200 italic border-l-2 border-emerald-500/50 pl-3 py-0.5 leading-relaxed">
-                        &ldquo;{cit.exact_excerpt}&rdquo;
-                      </blockquote>
-                    </article>
-                  ))
-                )}
-              </div>
+              </>
+            }
+            rightLabel={citationsOpen ? "Hide excerpts" : "Show title, page & excerpt"}
+          >
+            {result.citations.length === 0 ? (
+              <p className="text-xs text-slate-400">
+                No citations survived verification for this consult.
+              </p>
+            ) : (
+              result.citations.map((cit, idx) => (
+                <article
+                  key={`${cit.chunk_id}-${idx}`}
+                  className="rounded-xl bg-bg border border-emerald-500/30 p-3 space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>{cit.guideline_title}</span>
+                      <span className="text-sky-300">• p.{cit.page_number}</span>
+                      {cit.section && (
+                        <span className="text-slate-400 font-normal">• {cit.section}</span>
+                      )}
+                    </div>
+                    {cit.is_manual_note && (
+                      <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/35">
+                        (your note)
+                      </span>
+                    )}
+                  </div>
+                  <blockquote className="text-xs text-slate-200 italic border-l-2 border-emerald-500/50 pl-3 py-0.5 leading-relaxed">
+                    &ldquo;{cit.exact_excerpt}&rdquo;
+                  </blockquote>
+                </article>
+              ))
             )}
-          </section>
+          </CollapsibleSection>
 
           {/* Collapsible Retrieved Chunks */}
-          <section className="bg-surface border border-borderSubtle rounded-2xl overflow-hidden">
-            <button
-              type="button"
-              onClick={() => setChunksOpen((v) => !v)}
-              aria-expanded={chunksOpen}
-              className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-surfaceElevated/40 transition-colors"
-            >
-              <div className="flex items-center gap-2 text-sm font-bold text-white">
-                {chunksOpen ? (
-                  <ChevronDown className="w-4 h-4 text-slate-400" />
-                ) : (
-                  <ChevronRight className="w-4 h-4 text-slate-400" />
-                )}
-                <BookOpen className="w-4 h-4 text-sky-400" />
+          <CollapsibleSection
+            open={chunksOpen}
+            onToggle={() => setChunksOpen((v) => !v)}
+            title={
+              <>
+                <BookOpen className="w-4 h-4 text-sky-400 shrink-0" />
                 <span>Retrieved Guideline Chunks ({result.retrieved_chunks.length})</span>
-              </div>
-              <span className="text-xs text-slate-400">
-                {chunksOpen ? "Hide passages" : "Inspect retrieved passages"}
-              </span>
-            </button>
-
-            {chunksOpen && (
-              <div className="px-4 pb-4 space-y-2.5 border-t border-borderSubtle pt-3">
-                {result.retrieved_chunks.length === 0 ? (
-                  <p className="text-xs text-slate-400">No chunks were retrieved.</p>
-                ) : (
-                  result.retrieved_chunks.map((hit, idx) => (
-                    <article
-                      key={hit.chunk_id}
-                      className="rounded-xl bg-bg border border-borderSubtle p-3 space-y-2"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="text-xs font-semibold text-white">
-                          #{idx + 1} • {hit.guideline_title}{" "}
-                          <span className="text-slate-400 font-normal">
-                            (p.{hit.page_number}
-                            {hit.section_header ? ` • ${hit.section_header}` : ""})
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
-                          <span className="px-1.5 py-0.5 rounded bg-surfaceElevated text-slate-300 border border-borderSubtle">
-                            {hit.kind === "manual_note" ? "(your note)" : hit.kind}
-                          </span>
-                          {hit.rrf_score !== null && (
-                            <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300">
-                              RRF {hit.rrf_score.toFixed(4)}
-                            </span>
-                          )}
-                          {hit.bm25_score !== null && (
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
-                              BM25 {hit.bm25_score.toFixed(3)}
-                            </span>
-                          )}
-                          {hit.cosine_score !== null && (
-                            <span className="px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300">
-                              Cos {hit.cosine_score.toFixed(3)}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      <p className="text-xs text-slate-300 whitespace-pre-wrap leading-relaxed">
-                        {hit.content}
-                      </p>
-                    </article>
-                  ))
-                )}
-              </div>
+              </>
+            }
+            rightLabel={chunksOpen ? "Hide passages" : "Inspect retrieved passages"}
+          >
+            {result.retrieved_chunks.length === 0 ? (
+              <p className="text-xs text-slate-400">No chunks were retrieved.</p>
+            ) : (
+              result.retrieved_chunks.map((hit, idx) => (
+                <article
+                  key={hit.chunk_id}
+                  className="rounded-xl bg-bg border border-borderSubtle p-3 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-white">
+                      #{idx + 1} • {hit.guideline_title}{" "}
+                      <span className="text-slate-400 font-normal">
+                        (p.{hit.page_number}
+                        {hit.section_header ? ` • ${hit.section_header}` : ""})
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                      <span className="px-1.5 py-0.5 rounded bg-surfaceElevated text-slate-300 border border-borderSubtle">
+                        {hit.kind === "manual_note"
+                          ? "your note"
+                          : hit.kind === "figure_summary"
+                            ? "figure"
+                            : hit.kind}
+                      </span>
+                      {diagnosticsOpen && hit.rrf_score !== null && (
+                        <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300">
+                          RRF {hit.rrf_score.toFixed(4)}
+                        </span>
+                      )}
+                      {diagnosticsOpen && hit.bm25_score !== null && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
+                          BM25 {hit.bm25_score.toFixed(3)}
+                        </span>
+                      )}
+                      {diagnosticsOpen && hit.cosine_score !== null && (
+                        <span className="px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300">
+                          Cos {hit.cosine_score.toFixed(3)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <p className="text-xs text-slate-300 whitespace-pre-wrap leading-relaxed">
+                    {hit.content}
+                  </p>
+                </article>
+              ))
             )}
-          </section>
+          </CollapsibleSection>
         </div>
       )}
     </div>

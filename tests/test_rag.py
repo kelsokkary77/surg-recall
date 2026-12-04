@@ -7,9 +7,10 @@ import sqlite3
 import numpy as np
 import pytest
 
+from backend.config import Settings
 from backend.db import db_session, init_db
 from backend.models import SearchHit
-from backend.rag import VectorIndexCache, rrf_fuse, sanitize_fts_query, vector_search
+from backend.rag import VectorIndexCache, hybrid_search, rrf_fuse, sanitize_fts_query, vector_search
 
 
 class TestSanitizeFtsQuery:
@@ -133,3 +134,121 @@ class TestVectorMinCosineThreshold:
             # When no chunk passes min_cosine=0.85, returns empty list cleanly
             empty = vector_search(conn, cache, q_vec, "gemini-embedding-001", min_cosine=0.85)
             assert empty == []
+
+
+class TestHybridSearchMultiTermAndTieBreak:
+    def test_rrf_tie_breaker_prefers_higher_cosine_over_chunk_id(self) -> None:
+        bm25 = [
+            SearchHit(
+                chunk_id="000-breast",
+                guideline_id="g_breast",
+                guideline_title="Palpable Breast Masses",
+                specialty="Breast",
+                year=2022,
+                page_number=1,
+                section_header="Palpable Breast Masses",
+                kind="text",
+                content="Palpable breast mass diagnostic imaging.",
+                bm25_score=5.4,
+            )
+        ]
+        vec = [
+            SearchHit(
+                chunk_id="zzz-appendicitis",
+                guideline_id="g_app",
+                guideline_title="WSES 2020 Acute Appendicitis",
+                specialty="General Surgery",
+                year=2020,
+                page_number=31,
+                section_header="Recommendation",
+                kind="text",
+                content="Non-operative management of appendiceal mass.",
+                cosine_score=0.71,
+            )
+        ]
+
+        fused = rrf_fuse(bm25, vec, k=60)
+        assert fused[0].chunk_id == "zzz-appendicitis"
+
+    def test_hybrid_search_appendicular_mass_beats_generic_breast_mass_repetition(self, tmp_path) -> None:
+        db_path = tmp_path / "rag_hybrid.db"
+        init_db(db_path)
+
+        app_vec = np.array([1.0, 0.0, 0.0], dtype=np.float32).tobytes()
+        breast_vec = np.array([0.2, 0.98, 0.0], dtype=np.float32).tobytes()
+
+        with db_session(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO guidelines (id, title, specialty, year, filename, page_count, chunk_count, embedding_model, report_json, created_at)
+                VALUES
+                    ('g_breast', 'ACR Appropriateness Criteria: Palpable Breast Masses', 'Breast', 2022, 'breast.pdf', 10, 25, 'gemini-embedding-001', '{}', '2026-01-01T00:00:00Z'),
+                    ('g_app', 'WSES 2020 Acute Appendicitis Jerusalem', 'General Surgery', 2020, 'app.pdf', 35, 2, 'gemini-embedding-001', '{}', '2026-01-01T00:00:00Z')
+                """
+            )
+            # 25 breast chunks heavily repeating "mass" / "masses"
+            for i in range(25):
+                cid = f"000-breast-{i:02d}"
+                text = "Palpable breast mass. Evaluate palpable mass with US for benign mass or suspicious breast masses."
+                conn.execute(
+                    "INSERT INTO chunks (id, guideline_id, page_number, section_header, kind, content, embedding) VALUES (?, 'g_breast', ?, 'Palpable Breast Masses', 'text', ?, ?)",
+                    (cid, i + 1, text, breast_vec),
+                )
+                conn.execute(
+                    "INSERT INTO chunks_fts (chunk_id, content, section_header) VALUES (?, ?, 'Palpable Breast Masses')",
+                    (cid, text),
+                )
+
+            # Appendicitis chunks using "appendiceal mass" and "appendicular"
+            app_mass_text = "Initial non-operative management of appendiceal mass followed by interval appendectomy if recurrent."
+            conn.execute(
+                "INSERT INTO chunks (id, guideline_id, page_number, section_header, kind, content, embedding) VALUES ('zzz-app-mass', 'g_app', 31, 'Recommendation', 'text', ?, ?)",
+                (app_mass_text, app_vec),
+            )
+            conn.execute(
+                "INSERT INTO chunks_fts (chunk_id, content, section_header) VALUES ('zzz-app-mass', ?, 'Recommendation')",
+                (app_mass_text,),
+            )
+
+            app_only_text = "Appendicular stump closure and complicated appendicitis outcomes."
+            conn.execute(
+                "INSERT INTO chunks (id, guideline_id, page_number, section_header, kind, content, embedding) VALUES ('zzz-app-only', 'g_app', 26, 'Recommendation', 'text', ?, ?)",
+                (app_only_text, app_vec),
+            )
+            conn.execute(
+                "INSERT INTO chunks_fts (chunk_id, content, section_header) VALUES ('zzz-app-only', ?, 'Recommendation')",
+                (app_only_text,),
+            )
+
+        class _QueryEmbedder:
+            def embed(self, texts, model: str):
+                return [[1.0, 0.0, 0.0] for _ in texts]
+
+        settings = Settings(
+            llm_base_url="https://example.invalid/v1",
+            llm_api_key="dummy",
+            llm_model="gpt-4.1",
+            embedding_model="gemini-embedding-001",
+            embedding_api_key="dummy",
+            min_cosine=0.62,
+            top_k=5,
+            data_dir=tmp_path,
+            frontend_dist=tmp_path / "dist",
+        )
+        cache = VectorIndexCache()
+        with db_session(db_path) as conn:
+            res = hybrid_search(
+                conn=conn,
+                index_cache=cache,
+                query="appendicular mass",
+                settings=settings,
+                embedding_client=_QueryEmbedder(),  # type: ignore[arg-type]
+            )
+
+        assert res.bm25_hits[0].chunk_id == "zzz-app-mass"
+        assert res.fused_hits[0].chunk_id == "zzz-app-mass"
+        assert all(h.guideline_id == "g_app" for h in res.fused_hits[:2])
+        assert "appendicular" in res.highlight_terms
+        assert "appendiceal" in res.highlight_terms
+        assert "mass" in res.highlight_terms
+        assert "masses" in res.highlight_terms

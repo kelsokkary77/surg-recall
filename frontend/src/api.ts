@@ -1,5 +1,6 @@
 import type {
   AnswerCheckResponse,
+  CardMCQResponse,
   CardMode,
   CardReviewResponse,
   CardStatus,
@@ -228,12 +229,16 @@ export async function fetchTrainQueue(params?: {
   filterMode?: "due" | "approved" | "draft" | "archived" | "all";
   system?: string;
   cardMode?: string;
+  source?: string;
+  randomize?: boolean;
   limit?: number;
 }): Promise<TrainQueueResponse> {
   const sp = new URLSearchParams();
   if (params?.filterMode) sp.set("filter_mode", params.filterMode);
   if (params?.system && params.system !== "all") sp.set("system", params.system);
   if (params?.cardMode && params.cardMode !== "all") sp.set("card_mode", params.cardMode);
+  if (params?.source && params.source !== "all") sp.set("source", params.source);
+  if (typeof params?.randomize === "boolean") sp.set("randomize", String(params.randomize));
   if (params?.limit) sp.set("limit", String(params.limit));
   const qs = sp.toString();
   const res = await apiFetch(`/api/train/queue${qs ? `?${qs}` : ""}`);
@@ -286,6 +291,21 @@ export async function checkTrainAnswer(
     body: JSON.stringify({ user_answer: userAnswer, use_variant: useVariant })
   });
   return (await res.json()) as AnswerCheckResponse;
+}
+
+export async function fetchTrainCardMCQ(
+  cardId: string,
+  options?: { useVariant?: boolean; forceRefresh?: boolean }
+): Promise<CardMCQResponse> {
+  const res = await apiFetch(`/api/train/cards/${encodeURIComponent(cardId)}/mcq`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      use_variant: options?.useVariant ?? true,
+      force_refresh: options?.forceRefresh ?? false
+    })
+  });
+  return (await res.json()) as CardMCQResponse;
 }
 
 export async function reviewTrainCard(
