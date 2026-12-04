@@ -6,6 +6,8 @@ Personal, single-user, mobile-first PWA for a practicing general and laparoscopi
 3. **Library** *(Phase 1)*: PDF ingestion with table preservation, per-page quality flags, page inspector, manual flowchart notes, and hybrid BM25 + Vector + RRF search testing.
 
 > **Recall aid. Verify against the source. De-identified data only.** It is not a diagnostic device.
+>
+> **Live deployment:** [https://surg-recall.mooo.com](https://surg-recall.mooo.com) *(protected by `APP_TOKEN`)*
 
 ---
 
